@@ -2,6 +2,7 @@ package helper
 
 import (
 	"HeTu/util"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 
 // 定义tag和名称的映射关系
 var TagToName = map[int]string{
-	0:  "",
+	0:  "EOC / Reserved",
 	1:  "BOOLEAN",
 	2:  "INTEGER",
 	3:  "BIT STRING",
@@ -26,13 +27,16 @@ var TagToName = map[int]string{
 	12: "UTF8String",
 	16: "SEQUENCE",
 	17: "SET",
+	18: "NumericString",
 	19: "PrintableString",
 	20: "T61String",
 	22: "IA5String",
 	23: "UTCTime",
 	24: "GeneralizedTime",
-	27: "TagGeneralString",
-	30: "TagBMPString",
+	26: "VisibleString",
+	27: "GeneralString",
+	28: "UniversalString",
+	30: "BMPString",
 }
 
 type ASN1Content struct {
@@ -42,55 +46,66 @@ type ASN1Content struct {
 
 var ClassToNum = map[int]int{
 	0: 0,
-	1: 64,  //0x40,第7位为1
-	2: 128, //0x80,第8位为1
-	3: 192, //0xc0,第8位和第7位为1
+	1: 64,  // 0x40, Application
+	2: 128, // 0x80, Context-Specific
+	3: 192, // 0xC0, Private
 }
 
 type ASN1Node struct {
-	//this Tag is real Number in asn1
-	Tag, Class, Length int
+	// Tag 为组合后的展示 Tag 编号，RawTag 为原始 Tag 编号
+	Tag, RawTag, Class, Length int
+	Offset                     int // 在根 DER 数据中的起始字节偏移
+	HeaderLen                  int // TLV 头部字节长度
+	ContentLen                 int // 内容字节长度
+	Constructed                bool
+	Encapsulated               bool // OCTET STRING / BIT STRING 内嵌 DER 自动展开标记
+
 	Children           []*ASN1Node
 	Value              string
 	Content, FullBytes []byte
-	Error              string // 添加错误信息字段
-	Depth              int    // 添加深度字段防止无限递归
+	Error              string
+	Depth              int
+
+	// 面向证书查看器的语义增强字段
+	SemanticLabel        string // 如 "tbsCertificate (待签名主体)"、"Extension: 增量证书描述符"
+	OID                  string // 若节点本身或关联扩展对应某个 OID，记录点分 OID 以便搜索定位
+	InlineSummary        string // 树节点单行摘要预览（无需点开即可阅读短值）
+	DetailInterpretation string // 右侧检查器顶部的结构化业务解释
 }
 
-// ParseAsn1WithMaxDepth 带最大深度限制的ASN1解析
+// ParseAsn1 解析 ASN.1 数据并自动注入 X.509 / PKCS#7 / DeltaCertificateDescriptor 语义标注
 func ParseAsn1(data []byte) ASN1Node {
-	return parseAsn1WithDepth(data, 0, 20) // 最大深度20层
+	root := parseAsn1WithDepthAndOffset(data, 0, 0, 32)
+	AnnotateASN1Tree(&root)
+	return root
 }
 
-// parseAsn1WithDepth 内部解析函数，带深度控制
 func parseAsn1WithDepth(data []byte, currentDepth, maxDepth int) ASN1Node {
+	return parseAsn1WithDepthAndOffset(data, 0, currentDepth, maxDepth)
+}
+
+// parseAsn1WithDepthAndOffset 使用宽松 TLV 解析器结合深度与字节偏移追踪
+func parseAsn1WithDepthAndOffset(data []byte, baseOffset, currentDepth, maxDepth int) ASN1Node {
 	var thisNode ASN1Node
 	thisNode.Depth = currentDepth
+	thisNode.Offset = baseOffset
 
-	// 检查深度限制
 	if currentDepth >= maxDepth {
 		thisNode.Error = fmt.Sprintf("超过最大解析深度 %d", maxDepth)
 		thisNode.Value = "解析深度过深"
 		return thisNode
 	}
-
-	// 检查数据长度
 	if len(data) == 0 {
 		thisNode.Error = "数据为空"
 		thisNode.Value = "空数据"
 		return thisNode
 	}
-
-	// 检查数据长度是否过大（防止内存溢出）
-	if len(data) > 10*1024*1024 { // 10MB限制
+	if len(data) > 10*1024*1024 {
 		thisNode.Error = fmt.Sprintf("数据过大: %d bytes", len(data))
 		thisNode.Value = "数据过大，无法解析"
 		return thisNode
 	}
 
-	var node asn1.RawValue
-
-	// 安全的ASN1解析，捕获panic
 	defer func() {
 		if r := recover(); r != nil {
 			thisNode.Error = fmt.Sprintf("解析panic: %v", r)
@@ -98,194 +113,163 @@ func parseAsn1WithDepth(data []byte, currentDepth, maxDepth int) ASN1Node {
 		}
 	}()
 
-	_, err := asn1.Unmarshal(data, &node)
+	tlv, _, err := parseTLV(data)
 	if err != nil {
-		// 检查是否是IA5String相关的错误，如果是则尝试手动解析
-		errStr := err.Error()
-		// 更宽松的错误检测：只要包含 "IA5String" 和 "invalid" 或 "syntax error" 就尝试手动解析
-		if strings.Contains(errStr, "IA5String") && (strings.Contains(errStr, "invalid") || strings.Contains(errStr, "syntax error")) {
-			// 尝试手动解析IA5String
-			manualNode, manualErr := parseIA5StringManually(data)
-			if manualErr == nil {
-				// 手动解析成功，使用手动解析的结果
-				thisNode.Tag = manualNode.Tag
-				thisNode.Class = manualNode.Class
-				thisNode.Length = manualNode.Length
-				thisNode.FullBytes = manualNode.FullBytes
-				thisNode.Content = manualNode.Content
-				// 添加警告信息，但不阻止解析
-				thisNode.Error = fmt.Sprintf("警告: IA5String包含非标准字符，已尝试解析")
-				// 继续处理，不返回
-			} else {
-				// 手动解析也失败，尝试更通用的手动解析
-				genericNode, genericErr := parseASN1Manually(data)
-				if genericErr == nil {
-					thisNode.Tag = genericNode.Tag
-					thisNode.Class = genericNode.Class
-					thisNode.Length = genericNode.Length
-					thisNode.FullBytes = genericNode.FullBytes
-					thisNode.Content = genericNode.Content
-					thisNode.Error = fmt.Sprintf("警告: ASN1解析遇到问题，已使用手动解析 (原始错误: %v)", err)
-				} else {
-					// 所有手动解析都失败，返回错误
-					thisNode.Error = fmt.Sprintf("ASN1解析错误: %v (手动解析也失败: %v)", err, manualErr)
-					thisNode.Value = "解析错误"
-					return thisNode
-				}
-			}
-		} else {
-			// 其他类型的错误，也尝试通用手动解析
-			genericNode, genericErr := parseASN1Manually(data)
-			if genericErr == nil {
-				thisNode.Tag = genericNode.Tag
-				thisNode.Class = genericNode.Class
-				thisNode.Length = genericNode.Length
-				thisNode.FullBytes = genericNode.FullBytes
-				thisNode.Content = genericNode.Content
-				thisNode.Error = fmt.Sprintf("警告: ASN1解析遇到问题，已使用手动解析 (原始错误: %v)", err)
-			} else {
-				// 手动解析也失败，返回错误
-				thisNode.Error = fmt.Sprintf("ASN1解析错误: %v", err)
-				thisNode.Value = "解析错误"
-				return thisNode
-			}
+		// 回退到旧版通用手动解析以最大限度容错
+		genericNode, genericErr := parseASN1Manually(data)
+		if genericErr != nil {
+			thisNode.Error = fmt.Sprintf("ASN1解析错误: %v", err)
+			thisNode.Value = "解析错误"
+			return thisNode
 		}
-	} else {
-		// 正常解析成功
-		// 设置基本属性
-		thisNode.Tag = node.Tag
-		if node.IsCompound {
-			thisNode.Tag = node.Tag + 32
-		}
-		thisNode.Tag += ClassToNum[node.Class]
-		thisNode.Class = node.Class
-		thisNode.Length = len(node.FullBytes)
-		thisNode.FullBytes = node.FullBytes
-
-		// 处理复合类型
-		if node.IsCompound || isCompoundSafe(node) {
-			thisNodeValue := node.Bytes
-			childCount := 0
-			maxChildren := 1000 // 限制子节点数量
-
-			for len(thisNodeValue) > 0 && childCount < maxChildren {
-				// 安全的子节点解析
-				childNode := parseAsn1WithDepth(thisNodeValue, currentDepth+1, maxDepth)
-
-				// 如果子节点解析失败，停止继续解析
-				if childNode.Error != "" {
-					break
-				}
-
-				thisNode.Children = append(thisNode.Children, &childNode)
-				childCount++
-
-				// 防止无限循环
-				if childNode.Length <= 0 || childNode.Length > len(thisNodeValue) {
-					break
-				}
-
-				thisNodeValue = thisNodeValue[childNode.Length:]
-
-			}
-
-			if childCount >= maxChildren {
-				thisNode.Error = fmt.Sprintf("子节点过多，已截断（显示前%d个）", maxChildren)
-			}
-
-		} else {
-			thisNode.Content = node.Bytes
-		}
-
-		// 构建显示值
+		thisNode.Tag = genericNode.Tag
+		thisNode.RawTag = getOriginalTag(genericNode.Tag)
+		thisNode.Class = genericNode.Class
+		thisNode.Length = genericNode.Length
+		thisNode.FullBytes = genericNode.FullBytes
+		thisNode.Content = genericNode.Content
+		thisNode.ContentLen = len(genericNode.Content)
+		thisNode.HeaderLen = len(genericNode.FullBytes) - len(genericNode.Content)
+		thisNode.Error = fmt.Sprintf("警告: 非严格DER编码 (%v)", err)
 		thisNode.Value = buildAsn1ValueSafe(thisNode)
 		return thisNode
 	}
 
-	// 手动解析路径：处理复合类型
-	if thisNode.Tag >= 32 && thisNode.Tag < 64 || thisNode.Tag >= 96 && thisNode.Tag < 128 ||
-		thisNode.Tag >= 160 && thisNode.Tag < 192 || thisNode.Tag >= 224 && thisNode.Tag < 256 {
-		// 可能是复合类型，尝试解析子节点
-		thisNodeValue := thisNode.Content
-		childCount := 0
-		maxChildren := 1000
+	thisNode.Class = tlv.Class
+	thisNode.RawTag = tlv.Tag
+	thisNode.Constructed = tlv.Constructed
+	thisNode.Tag = tlv.Tag
+	if tlv.Constructed {
+		thisNode.Tag += 32
+	}
+	thisNode.Tag += ClassToNum[tlv.Class]
 
-		for len(thisNodeValue) > 0 && childCount < maxChildren {
-			childNode := parseAsn1WithDepth(thisNodeValue, currentDepth+1, maxDepth)
-			if childNode.Error != "" {
+	thisNode.FullBytes = tlv.FullBytes
+	thisNode.Length = len(tlv.FullBytes)
+	thisNode.Content = tlv.Content
+	thisNode.ContentLen = len(tlv.Content)
+	thisNode.HeaderLen = len(tlv.FullBytes) - len(tlv.Content)
+
+	maxChildren := 1000
+	if tlv.Constructed {
+		sub := tlv.Content
+		childOffset := baseOffset + thisNode.HeaderLen
+		childCount := 0
+		for len(sub) > 0 && childCount < maxChildren {
+			childNode := parseAsn1WithDepthAndOffset(sub, childOffset, currentDepth+1, maxDepth)
+			if childNode.Error != "" && childNode.Length <= 0 {
+				break
+			}
+			if childNode.Length <= 0 || childNode.Length > len(sub) {
 				break
 			}
 			thisNode.Children = append(thisNode.Children, &childNode)
+			childOffset += childNode.Length
+			sub = sub[childNode.Length:]
 			childCount++
-			if childNode.Length <= 0 || childNode.Length > len(thisNodeValue) {
-				break
-			}
-			thisNodeValue = thisNodeValue[childNode.Length:]
+		}
+		if childCount >= maxChildren && len(sub) > 0 {
+			thisNode.Error = fmt.Sprintf("子节点过多，已截断（显示前%d个）", maxChildren)
+		}
+	} else if encapBytes, encapDeltaOffset, ok := detectEncapsulatedDER(tlv); ok {
+		// 对封装完整 DER 结构的 OCTET STRING（如 X.509 扩展值）或 BIT STRING（如 RSA 公钥 / ECDSA 签名）自动展开内嵌树
+		thisNode.Encapsulated = true
+		childNode := parseAsn1WithDepthAndOffset(encapBytes, baseOffset+thisNode.HeaderLen+encapDeltaOffset, currentDepth+1, maxDepth)
+		if childNode.Error == "" && childNode.Length == len(encapBytes) {
+			thisNode.Children = append(thisNode.Children, &childNode)
+		} else {
+			thisNode.Encapsulated = false
 		}
 	}
 
-	// 构建显示值
 	thisNode.Value = buildAsn1ValueSafe(thisNode)
+	thisNode.InlineSummary = buildDefaultInlineSummary(&thisNode)
 	return thisNode
 }
 
-// isCompoundSafe 安全的复合类型检查
+// detectEncapsulatedDER 检测原始 OCTET STRING 或 BIT STRING 内部是否完整封装了一个合法的 ASN.1 DER 元素
+func detectEncapsulatedDER(tlv tlvNode) (inner []byte, offsetDelta int, ok bool) {
+	if tlv.Class != 0 || tlv.Constructed {
+		return nil, 0, false
+	}
+	switch tlv.Tag {
+	case 4: // OCTET STRING (常见于 X.509 Extension.extnValue)
+		if len(tlv.Content) < 2 || tlv.Content[0] == 0x00 || tlv.Content[0] == 0xFF {
+			return nil, 0, false
+		}
+		parsed, rest, err := parseTLV(tlv.Content)
+		if err != nil || len(rest) != 0 {
+			return nil, 0, false
+		}
+		// 仅当内层是常见通用标签或上下文复合标签时才视为内嵌 ASN.1，防止纯随机哈希值(如 20 字节 SKI 恰好满足首字节长度)被误展开
+		if parsed.Class == 0 && (parsed.Tag == 1 || parsed.Tag == 2 || parsed.Tag == 3 || parsed.Tag == 4 ||
+			parsed.Tag == 5 || parsed.Tag == 6 || parsed.Tag == 10 || parsed.Tag == 12 || parsed.Tag == 16 ||
+			parsed.Tag == 17 || parsed.Tag == 19 || parsed.Tag == 22 || parsed.Tag == 23 || parsed.Tag == 24 || parsed.Tag == 30) {
+			// 对原始简单标签进一步校验：若是长随机字节伪装成非字符串原始标签则排除
+			if !parsed.Constructed && parsed.Tag != 3 && parsed.Tag != 4 && parsed.Tag != 2 && parsed.Tag != 6 &&
+				parsed.Tag != 10 && parsed.Tag != 12 && parsed.Tag != 19 && parsed.Tag != 22 && parsed.Tag != 23 && parsed.Tag != 24 {
+				return nil, 0, false
+			}
+			return tlv.Content, 0, true
+		}
+		if parsed.Class == 2 && parsed.Constructed && len(parsed.Children) > 0 {
+			return tlv.Content, 0, true
+		}
+		return nil, 0, false
+
+	case 3: // BIT STRING (仅当 unusedBits==0 且内部完整封装了一个复合 SEQUENCE，如 RSA 公钥或 ECDSA/SM2 签名时展开)
+		if len(tlv.Content) < 4 || tlv.Content[0] != 0x00 || tlv.Content[1] != 0x30 {
+			return nil, 0, false
+		}
+		parsed, rest, err := parseTLV(tlv.Content[1:])
+		if err != nil || len(rest) != 0 || !parsed.Constructed || len(parsed.Children) < 2 {
+			return nil, 0, false
+		}
+		return tlv.Content[1:], 1, true
+	}
+	return nil, 0, false
+}
+
+// isCompoundSafe 保留旧函数签名兼容
 func isCompoundSafe(node asn1.RawValue) bool {
-	if len(node.Bytes) == 0 {
+	if node.Class != asn1.ClassUniversal || node.Tag != asn1.TagOctetString {
 		return false
 	}
-
-	defer func() {
-		// 捕获可能的panic
-		recover()
-	}()
-
-	var nodeNext asn1.RawValue
-	_, err := asn1.Unmarshal(node.Bytes, &nodeNext)
-	return err == nil
+	if len(node.Bytes) < 2 || node.Bytes[0] == 0x00 || node.Bytes[0] == 0xFF {
+		return false
+	}
+	_, rest, err := parseTLV(node.Bytes)
+	return err == nil && len(rest) == 0
 }
 
 // getOriginalTag 从修改后的tag中提取原始tag值
 func getOriginalTag(tag int) int {
-	// 根据tag的范围提取原始tag值
 	if tag < 32 {
-		// Universal Simple (0-31)
 		return tag
-	} else if 32 <= tag && tag < 64 {
-		// Universal Structure (32-63)
+	} else if tag < 64 {
 		return tag - 32
-	} else if 64 <= tag && tag < 96 {
-		// Application Simple (64-95)
+	} else if tag < 96 {
 		return tag - 64
-	} else if 96 <= tag && tag < 128 {
-		// Application Structure (96-127)
+	} else if tag < 128 {
 		return tag - 96
-	} else if 128 <= tag && tag < 160 {
-		// Context Specific Simple (128-159)
+	} else if tag < 160 {
 		return tag - 128
-	} else if 160 <= tag && tag < 192 {
-		// Context Specific Structure (160-191)
+	} else if tag < 192 {
 		return tag - 160
-	} else if 192 <= tag && tag < 224 {
-		// Private Simple (192-223)
+	} else if tag < 224 {
 		return tag - 192
-	} else if 224 <= tag && tag < 256 {
-		// Private Structure (224-255)
+	} else if tag < 256 {
 		return tag - 224
 	}
-	// 如果超出范围，返回原值
 	return tag
 }
 
-// buildAsn1ValueSafe 安全的ASN1值构建函数
+// buildAsn1ValueSafe 安全的 ASN.1 节点值构建函数（严格区分 Universal 与 Context-Specific 标签）
 func buildAsn1ValueSafe(node ASN1Node) (data string) {
-	// 如果有错误，返回错误信息
-	if node.Error != "" {
+	if node.Error != "" && len(node.Content) == 0 {
 		return fmt.Sprintf("错误: %s", node.Error)
 	}
-
-	// 防止内容过大
-	if len(node.Content) > 1024*1024 { // 1MB限制
+	if len(node.Content) > 1024*1024 {
 		return fmt.Sprintf("内容过大 (%d bytes)", len(node.Content))
 	}
 
@@ -295,141 +279,676 @@ func buildAsn1ValueSafe(node ASN1Node) (data string) {
 		}
 	}()
 
-	// 默认显示Hex编码
 	data = hex.EncodeToString(node.Content)
 
-	// 提取原始tag值用于匹配
-	originalTag := getOriginalTag(node.Tag)
+	// Context-Specific 原始节点（如 SAN/AIA/CRL 中的 [2] dNSName、[6] URI、[1] rfc822Name）
+	if node.Class == 2 && !node.Constructed {
+		if len(node.Content) > 0 && isReadableUTF8Text(node.Content) {
+			txt := string(node.Content)
+			return fmt.Sprintf("文本: %s\nHex: %s", txt, hex.EncodeToString(node.Content))
+		}
+		return FormatHexBlock(node.Content, true)
+	}
 
-	// 根据标签类型特殊处理
+	if node.Class != 0 {
+		return data
+	}
+
+	originalTag := node.RawTag
+	if originalTag == 0 && node.Tag > 0 {
+		originalTag = getOriginalTag(node.Tag)
+	}
+
 	switch originalTag {
+	case 1: // BOOLEAN
+		if len(node.Content) > 0 {
+			if node.Content[0] != 0 {
+				data = "TRUE (0xFF)"
+			} else {
+				data = "FALSE (0x00)"
+			}
+		}
 	case 2: // INTEGER
 		if bigInt, err := parseBigIntSafe(node.Content); err == nil {
-			data = bigInt.String()
-			if len(data) > 1000 {
-				data = data[:1000] + "...已截断"
+			decStr := bigInt.String()
+			if len(decStr) > 500 {
+				decStr = decStr[:500] + "...已截断"
 			}
+			hexStr := hex.EncodeToString(trimLeadingZeroForPositiveSerial(node.Content))
+			if len(node.Content) <= 8 {
+				data = fmt.Sprintf("十进制: %s\n十六进制: 0x%s", decStr, hexStr)
+			} else {
+				data = fmt.Sprintf("十六进制 (%d 字节):\n%s\n\n十进制:\n%s", len(trimLeadingZeroForPositiveSerial(node.Content)), FormatHexBlock(trimLeadingZeroForPositiveSerial(node.Content), false), decStr)
+			}
+		} else {
+			data = FormatHexBlock(node.Content, false)
 		}
 	case 3: // BIT STRING
 		if ret, err := parseBitStringSafe(node.Content); err == nil {
-			data = hex.EncodeToString(ret.Bytes)
-			if len(data) > 200 {
-				data = data[:200] + "...已截断"
+			unused := len(node.Content)*8 - 8 - ret.BitLength
+			if unused < 0 {
+				unused = int(node.Content[0])
 			}
-			// 尝试SM2签名解析（安全版本）
-			if r, s, err := sm2SignDataSafe(ret.Bytes); err == nil {
-				data = fmt.Sprintf("r: %s\ns: %s", r, s)
+			var sb strings.Builder
+			sb.WriteString(fmt.Sprintf("有效载荷: %d 字节 (%d bits, 末尾未使用 %d bits)\n", len(ret.Bytes), ret.BitLength, unused))
+			if len(ret.Bytes) >= 64 && len(ret.Bytes) <= 80 {
+				if r, s, sigErr := sm2SignDataSafe(ret.Bytes); sigErr == nil {
+					sb.WriteString(fmt.Sprintf("ECDSA/SM2 签名分量:\n  r: %s\n  s: %s\n\n", r, s))
+				}
+			}
+			previewBytes := ret.Bytes
+			truncated := false
+			if len(previewBytes) > 2048 {
+				previewBytes = previewBytes[:2048]
+				truncated = true
+			}
+			sb.WriteString(FormatHexBlock(previewBytes, false))
+			if truncated {
+				sb.WriteString(fmt.Sprintf("\n... (仅预览前 2048 字节，共 %d 字节，点击下方「复制内容Hex」可获取全部字节)", len(ret.Bytes)))
+			}
+			data = sb.String()
+		}
+	case 4: // OCTET STRING
+		if len(node.Content) == 0 {
+			data = "(空 OCTET STRING)"
+		} else {
+			previewBytes := node.Content
+			truncated := false
+			if len(previewBytes) > 2048 {
+				previewBytes = previewBytes[:2048]
+				truncated = true
+			}
+			data = FormatHexBlock(previewBytes, true)
+			if truncated {
+				data += fmt.Sprintf("\n... (仅预览前 2048 字节，共 %d 字节)", len(node.Content))
 			}
 		}
+	case 5: // NULL
+		data = "NULL"
 	case 6: // OBJECT IDENTIFIER
 		if oid, err := ParseObjectIdentifierSafe(node.FullBytes); err == nil {
 			data = oid
 		}
-	case 12: // UTF8String
-		if isValidUTF8(node.Content) {
-			data = string(node.Content)
-			if len(data) > 500 {
-				data = data[:500] + "...已截断"
-			}
+	case 10: // ENUMERATED
+		if len(node.Content) > 0 {
+			data = new(big.Int).SetBytes(node.Content).String()
 		}
-	case 19: // PrintableString
-		if isPrintableString(node.Content) {
-			data = string(node.Content)
-			if len(data) > 500 {
-				data = data[:500] + "...已截断"
-			}
-		}
-	case 22: // IA5String
-		// 即使包含非标准字符，也尝试显示为字符串
-		// 这样可以显示那些不符合IA5String标准但实际存在的内容
-		if isIA5String(node.Content) {
-			// 标准IA5String，直接显示
-			data = string(node.Content)
-			if len(data) > 500 {
-				data = data[:500] + "...已截断"
-			}
-		} else {
-			// 包含非标准字符，尝试显示但添加警告
-			// 过滤掉控制字符，保留可打印字符
-			var sb strings.Builder
-			nonPrintableCount := 0
-			for _, b := range node.Content {
-				if b >= 32 && b < 127 {
-					sb.WriteByte(b)
-				} else if b == 9 || b == 10 || b == 13 {
-					// 允许制表符、换行符、回车符
-					sb.WriteByte(b)
-				} else {
-					nonPrintableCount++
-					// 对于非打印字符，显示为转义序列
-					sb.WriteString(fmt.Sprintf("\\x%02x", b))
-				}
-			}
-			result := sb.String()
-			if len(result) > 500 {
-				result = result[:500] + "...已截断"
-			}
-			if nonPrintableCount > 0 {
-				data = fmt.Sprintf("[警告: 包含%d个非标准字符] %s", nonPrintableCount, result)
-			} else {
-				data = result
-			}
+	case 12, 18, 19, 20, 22, 26, 27, 28, 30: // 各类 ASN.1 字符串
+		if s, ok := decodeASN1StringValue(tlvNode{Class: 0, Tag: originalTag, Content: node.Content}); ok {
+			data = s
 		}
 	case 23: // UTCTime
 		if timeStr, err := parseUTCTimeSafe(node.Content); err == nil {
-			data = timeStr
+			data = fmt.Sprintf("%s (CST)\n原始编码: %s", timeStr, string(node.Content))
 		}
 	case 24: // GeneralizedTime
 		if timeStr, err := parseGeneralizedTimeSafe(node.Content); err == nil {
-			data = timeStr
+			data = fmt.Sprintf("%s (CST)\n原始编码: %s", timeStr, string(node.Content))
 		}
 	}
 
 	return
 }
 
-// 安全的辅助函数
+func isReadableUTF8Text(b []byte) bool {
+	if len(b) == 0 || len(b) > 2048 || !isUTF8ValidBytes(b) {
+		return false
+	}
+	for _, c := range b {
+		if c < 32 && c != '\t' && c != '\n' && c != '\r' {
+			return false
+		}
+	}
+	return true
+}
 
-// parseBigIntSafe 安全的大整数解析
+func buildDefaultInlineSummary(node *ASN1Node) string {
+	if node == nil {
+		return ""
+	}
+	if node.Class == 2 && !node.Constructed {
+		if isReadableUTF8Text(node.Content) {
+			s := string(node.Content)
+			if len(s) > 48 {
+				s = s[:48] + "..."
+			}
+			return fmt.Sprintf("%q", s)
+		}
+		if len(node.Content) <= 20 && len(node.Content) > 0 {
+			return spaceHex(node.Content)
+		}
+		return fmt.Sprintf("%d 字节", len(node.Content))
+	}
+	if node.Class != 0 {
+		if node.Constructed {
+			return fmt.Sprintf("%d 项", len(node.Children))
+		}
+		return ""
+	}
+
+	switch node.RawTag {
+	case 1:
+		if len(node.Content) > 0 && node.Content[0] != 0 {
+			return "TRUE"
+		}
+		return "FALSE"
+	case 2:
+		trimmed := trimLeadingZeroForPositiveSerial(node.Content)
+		if len(trimmed) <= 4 {
+			return new(big.Int).SetBytes(trimmed).String()
+		}
+		h := hex.EncodeToString(trimmed)
+		if len(h) > 24 {
+			return "0x" + h[:24] + "..."
+		}
+		return "0x" + h
+	case 3:
+		if len(node.Content) > 0 {
+			payloadLen := len(node.Content) - 1
+			if node.Encapsulated {
+				return fmt.Sprintf("%d 字节 (内嵌 ASN.1)", payloadLen)
+			}
+			return fmt.Sprintf("%d 字节", payloadLen)
+		}
+	case 4:
+		if node.Encapsulated {
+			return fmt.Sprintf("%d 字节 (内嵌 ASN.1)", len(node.Content))
+		}
+		if len(node.Content) <= 20 && len(node.Content) > 0 {
+			return spaceHex(node.Content)
+		}
+		return fmt.Sprintf("%d 字节", len(node.Content))
+	case 5:
+		return "NULL"
+	case 6:
+		if oidStr, ok := decodeDottedOID(node.Content); ok {
+			node.OID = oidStr
+			if name, has := LookupOIDName(oidStr); has {
+				return fmt.Sprintf("%s (%s)", name, oidStr)
+			}
+			return oidStr
+		}
+	case 12, 18, 19, 20, 22, 26, 27, 28, 30:
+		if s, ok := decodeASN1StringValue(tlvNode{Class: 0, Tag: node.RawTag, Content: node.Content}); ok {
+			if len(s) > 48 {
+				s = s[:48] + "..."
+			}
+			return fmt.Sprintf("%q", s)
+		}
+	case 23:
+		if t, err := parseUTCTimeSafe(node.Content); err == nil {
+			return t + " (CST)"
+		}
+	case 24:
+		if t, err := parseGeneralizedTimeSafe(node.Content); err == nil {
+			return t + " (CST)"
+		}
+	case 16, 17:
+		return fmt.Sprintf("%d 项", len(node.Children))
+	}
+	return ""
+}
+
+// ============================================================================
+// X.509 证书、PKCS#7 及 DeltaCertificateDescriptor 语法树语义标注器
+// ============================================================================
+
+// AnnotateASN1Tree 自动识别 X.509 Certificate、PKCS#7 SignedData 与 DeltaCertificateDescriptor 并注入中文语义标签
+func AnnotateASN1Tree(root *ASN1Node) {
+	if root == nil || root.Error != "" {
+		return
+	}
+	if isASN1X509Certificate(root) {
+		annotateX509CertificateNode(root, "Certificate (X.509 证书)")
+		return
+	}
+	if isASN1PKCS7SignedData(root) {
+		annotatePKCS7Node(root)
+		return
+	}
+	if isASN1DeltaCertDescriptor(root) {
+		annotateDeltaDescriptorNode(root)
+		return
+	}
+}
+
+func isASN1X509Certificate(n *ASN1Node) bool {
+	if n == nil || n.Class != 0 || n.RawTag != 16 || len(n.Children) != 3 {
+		return false
+	}
+	tbs, sigAlg, sigVal := n.Children[0], n.Children[1], n.Children[2]
+	return tbs.Class == 0 && tbs.RawTag == 16 && len(tbs.Children) >= 6 &&
+		sigAlg.Class == 0 && sigAlg.RawTag == 16 && len(sigAlg.Children) >= 1 &&
+		sigVal.Class == 0 && sigVal.RawTag == 3
+}
+
+func isASN1PKCS7SignedData(n *ASN1Node) bool {
+	if n == nil || n.Class != 0 || n.RawTag != 16 || len(n.Children) < 2 {
+		return false
+	}
+	first := n.Children[0]
+	if first.Class == 0 && first.RawTag == 6 {
+		if oid, ok := decodeDottedOID(first.Content); ok {
+			return oid == "1.2.840.113549.1.7.2" || oid == "1.2.156.10197.6.1.4.2.2"
+		}
+	}
+	return false
+}
+
+func isASN1DeltaCertDescriptor(n *ASN1Node) bool {
+	if n == nil || n.Class != 0 || n.RawTag != 16 || len(n.Children) < 3 {
+		return false
+	}
+	first := n.Children[0]
+	last := n.Children[len(n.Children)-1]
+	if first.Class != 0 || first.RawTag != 2 || last.Class != 0 || last.RawTag != 3 {
+		return false
+	}
+	_, err := ParseDeltaCertificateDescriptor(n.FullBytes)
+	return err == nil
+}
+
+func annotatePKCS7Node(root *ASN1Node) {
+	root.SemanticLabel = "ContentInfo (PKCS#7 / CMS 容器)"
+	if len(root.Children) > 0 {
+		root.Children[0].SemanticLabel = "contentType"
+	}
+	if len(root.Children) > 1 && root.Children[1].Class == 2 && root.Children[1].RawTag == 0 {
+		contentWrap := root.Children[1]
+		contentWrap.SemanticLabel = "content [0]"
+		if len(contentWrap.Children) > 0 {
+			sd := contentWrap.Children[0]
+			sd.SemanticLabel = "SignedData (签名数据)"
+			for _, field := range sd.Children {
+				switch {
+				case field.Class == 0 && field.RawTag == 2:
+					field.SemanticLabel = "version (版本)"
+				case field.Class == 0 && field.RawTag == 17 && sd.Children[len(sd.Children)-1] != field:
+					field.SemanticLabel = "digestAlgorithms (摘要算法集合)"
+				case field.Class == 0 && field.RawTag == 16:
+					field.SemanticLabel = "encapContentInfo (封装内容)"
+				case field.Class == 2 && field.RawTag == 0:
+					field.SemanticLabel = fmt.Sprintf("certificates [0] (证书集合, 共 %d 张)", len(field.Children))
+					for idx, certNode := range field.Children {
+						if isASN1X509Certificate(certNode) {
+							annotateX509CertificateNode(certNode, fmt.Sprintf("Certificate #%d", idx+1))
+						}
+					}
+				case field.Class == 2 && field.RawTag == 1:
+					field.SemanticLabel = "crls [1] (吊销列表集合)"
+				case field.Class == 0 && field.RawTag == 17:
+					field.SemanticLabel = "signerInfos (签名者信息集合)"
+				}
+			}
+		}
+	}
+}
+
+func annotateX509CertificateNode(certNode *ASN1Node, title string) {
+	certNode.SemanticLabel = title
+	if parsed, err := ParseCertificateDetailed(certNode.FullBytes); err == nil {
+		certNode.InlineSummary = fmt.Sprintf("主体: %s | 算法: %s", parsed.Subject, parsed.PublicKey.Summary)
+		certNode.DetailInterpretation = fmt.Sprintf(
+			"X.509 证书摘要:\n  版本: v%d\n  序列号: %s\n  主体: %s\n  颁发者: %s\n  有效期: %s ~ %s (CST)\n  公钥: %s\n  签名算法: %s\n  SHA-256 指纹: %s",
+			parsed.Version,
+			parsed.SerialNumberHex,
+			parsed.Subject,
+			parsed.Issuer,
+			util.ToBeijingTime(parsed.NotBefore).Format(util.DateTime),
+			util.ToBeijingTime(parsed.NotAfter).Format(util.DateTime),
+			parsed.PublicKey.Summary,
+			parsed.SignatureAlgorithm.Display,
+			parsed.SHA256Fingerprint,
+		)
+	}
+
+	tbs := certNode.Children[0]
+	annotateTBSCertificateNode(tbs)
+	annotateAlgorithmIdentifierASN1(certNode.Children[1], "signatureAlgorithm (外层签名算法)")
+	sigVal := certNode.Children[2]
+	sigVal.SemanticLabel = "signatureValue (证书签名值)"
+}
+
+func annotateTBSCertificateNode(tbs *ASN1Node) {
+	tbs.SemanticLabel = "tbsCertificate (待签名证书主体)"
+	children := tbs.Children
+	cursor := 0
+
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 0 {
+		vNode := children[cursor]
+		vNode.SemanticLabel = "version [0] (版本)"
+		if len(vNode.Children) > 0 && len(vNode.Children[0].Content) > 0 {
+			ver := int(vNode.Children[0].Content[0]) + 1
+			vNode.InlineSummary = fmt.Sprintf("v%d", ver)
+			vNode.Children[0].InlineSummary = fmt.Sprintf("%d (对应 X.509 v%d)", ver-1, ver)
+		}
+		cursor++
+	}
+	if cursor < len(children) {
+		children[cursor].SemanticLabel = "serialNumber (证书序列号)"
+		cursor++
+	}
+	if cursor < len(children) {
+		annotateAlgorithmIdentifierASN1(children[cursor], "signature (TBS 签名算法)")
+		cursor++
+	}
+	if cursor < len(children) {
+		annotateDistinguishedNameASN1(children[cursor], "issuer (颁发者 DN)")
+		cursor++
+	}
+	if cursor < len(children) {
+		annotateValidityASN1(children[cursor], "validity (有效期)")
+		cursor++
+	}
+	if cursor < len(children) {
+		annotateDistinguishedNameASN1(children[cursor], "subject (主体 DN)")
+		cursor++
+	}
+	if cursor < len(children) {
+		annotateSPKIASN1(children[cursor], "subjectPublicKeyInfo (公钥信息)")
+		cursor++
+	}
+
+	for ; cursor < len(children); cursor++ {
+		rem := children[cursor]
+		if rem.Class == 2 {
+			switch rem.RawTag {
+			case 1:
+				rem.SemanticLabel = "issuerUniqueID [1]"
+			case 2:
+				rem.SemanticLabel = "subjectUniqueID [2]"
+			case 3:
+				rem.SemanticLabel = "extensions [3] (证书扩展)"
+				if len(rem.Children) > 0 && rem.Children[0].Class == 0 && rem.Children[0].RawTag == 16 {
+					extSeq := rem.Children[0]
+					extSeq.SemanticLabel = fmt.Sprintf("Extensions (共 %d 项)", len(extSeq.Children))
+					rem.InlineSummary = fmt.Sprintf("共 %d 项扩展", len(extSeq.Children))
+					for idx, extItem := range extSeq.Children {
+						annotateExtensionASN1(extItem, idx)
+					}
+				}
+			}
+		}
+	}
+}
+
+func annotateAlgorithmIdentifierASN1(node *ASN1Node, label string) {
+	if node == nil {
+		return
+	}
+	node.SemanticLabel = label
+	if tlv, err := parseExactTLV(node.FullBytes); err == nil {
+		if alg, algErr := parseAlgorithmIdentifierNode(tlv); algErr == nil {
+			node.OID = alg.OID
+			node.InlineSummary = alg.Display
+			node.DetailInterpretation = fmt.Sprintf("算法标识: %s\nOID: %s", alg.Name, alg.OID)
+		} else if alg, algErr := parseImplicitOrExplicitAlgorithmIdentifier(tlv); algErr == nil {
+			node.OID = alg.OID
+			node.InlineSummary = alg.Display
+			node.DetailInterpretation = fmt.Sprintf("算法标识: %s\nOID: %s", alg.Name, alg.OID)
+		}
+	}
+	if len(node.Children) > 0 && node.Children[0].Class == 0 && node.Children[0].RawTag == 6 {
+		node.Children[0].SemanticLabel = "algorithm"
+	}
+	if len(node.Children) > 1 {
+		node.Children[1].SemanticLabel = "parameters"
+	}
+}
+
+func annotateDistinguishedNameASN1(node *ASN1Node, label string) {
+	if node == nil {
+		return
+	}
+	node.SemanticLabel = label
+	if tlv, err := parseExactTLV(node.FullBytes); err == nil {
+		if dn, dnErr := decodeDNNode(tlv); dnErr == nil {
+			node.InlineSummary = dn
+			node.DetailInterpretation = "专有名称 (Distinguished Name):\n  " + dn
+		} else if dn, dnErr := decodeContextTaggedNameNode(tlv); dnErr == nil {
+			node.InlineSummary = dn
+			node.DetailInterpretation = "专有名称 (Distinguished Name):\n  " + dn
+		}
+	}
+	// 为内部每个 RDN SET 直接标注属性键值（如 CN=xxx），免去逐层点开 SET -> SEQUENCE
+	rdnNodes := node.Children
+	if len(rdnNodes) == 1 && rdnNodes[0].Class == 0 && rdnNodes[0].RawTag == 16 {
+		rdnNodes = rdnNodes[0].Children
+	}
+	for _, rdn := range rdnNodes {
+		if rdn.Class == 0 && rdn.RawTag == 17 {
+			rdn.SemanticLabel = "RDN"
+			var parts []string
+			for _, atv := range rdn.Children {
+				if len(atv.Children) >= 2 && atv.Children[0].Class == 0 && atv.Children[0].RawTag == 6 {
+					atv.SemanticLabel = "AttributeTypeAndValue"
+					atv.Children[0].SemanticLabel = "type"
+					atv.Children[1].SemanticLabel = "value"
+					if oid, ok := decodeDottedOID(atv.Children[0].Content); ok {
+						short := DNAttributeShortNames[oid]
+						if short == "" {
+							short = oid
+						}
+						val := strings.Trim(atv.Children[1].InlineSummary, "\"")
+						kv := fmt.Sprintf("%s=%s", short, val)
+						atv.InlineSummary = kv
+						parts = append(parts, kv)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				rdn.InlineSummary = strings.Join(parts, "+")
+			}
+		}
+	}
+}
+
+func annotateValidityASN1(node *ASN1Node, label string) {
+	if node == nil {
+		return
+	}
+	node.SemanticLabel = label
+	timeNodes := node.Children
+	if len(timeNodes) == 1 && timeNodes[0].Class == 0 && timeNodes[0].RawTag == 16 {
+		timeNodes = timeNodes[0].Children
+	}
+	if len(timeNodes) >= 2 {
+		timeNodes[0].SemanticLabel = "notBefore (生效时间)"
+		timeNodes[1].SemanticLabel = "notAfter (失效时间)"
+		nb := strings.TrimSuffix(timeNodes[0].InlineSummary, " (CST)")
+		na := strings.TrimSuffix(timeNodes[1].InlineSummary, " (CST)")
+		if nb != "" && na != "" {
+			node.InlineSummary = fmt.Sprintf("%s ~ %s", nb, na)
+		}
+	}
+}
+
+func annotateSPKIASN1(node *ASN1Node, label string) {
+	if node == nil || len(node.Children) < 2 {
+		return
+	}
+	node.SemanticLabel = label
+	annotateAlgorithmIdentifierASN1(node.Children[0], "algorithm (公钥算法)")
+	node.Children[1].SemanticLabel = "subjectPublicKey (公钥位串)"
+
+	if tlv, err := parseExactTLV(node.FullBytes); err == nil && len(tlv.Children) >= 2 {
+		if alg, algErr := parseAlgorithmIdentifierNode(tlv.Children[0]); algErr == nil {
+			if keyBytes, kErr := parseBitStringContent(tlv.Children[1]); kErr == nil {
+				pk := DescribePublicKey(alg, node.FullBytes, keyBytes)
+				node.OID = alg.OID
+				node.InlineSummary = pk.Summary
+				node.DetailInterpretation = fmt.Sprintf("SubjectPublicKeyInfo:\n  公钥算法: %s\n  公钥摘要: %s\n\n%s",
+					alg.Display, pk.Summary, pk.ExtraDetail)
+				node.Children[1].DetailInterpretation = pk.ExtraDetail
+
+				// 若是 RSA 内嵌公钥 SEQUENCE { modulus, publicExponent }，为两个 INTEGER 标注名称
+				if (alg.OID == "1.2.840.113549.1.1.1" || alg.OID == "1.2.840.113549.1.1.10") &&
+					len(node.Children[1].Children) == 1 && len(node.Children[1].Children[0].Children) >= 2 {
+					rsaSeq := node.Children[1].Children[0]
+					rsaSeq.SemanticLabel = "RSAPublicKey"
+					rsaSeq.Children[0].SemanticLabel = "modulus (n)"
+					rsaSeq.Children[1].SemanticLabel = "publicExponent (e)"
+				}
+			}
+		}
+	}
+}
+
+func annotateExtensionASN1(extNode *ASN1Node, occurrence int) {
+	if extNode == nil || len(extNode.Children) < 2 {
+		return
+	}
+	oidChild := extNode.Children[0]
+	oidStr, ok := decodeDottedOID(oidChild.Content)
+	if !ok {
+		extNode.SemanticLabel = fmt.Sprintf("Extension #%d", occurrence+1)
+		return
+	}
+	oidChild.SemanticLabel = "extnID"
+	extNode.OID = oidStr
+
+	idx := 1
+	critical := false
+	if idx < len(extNode.Children) && extNode.Children[idx].Class == 0 && extNode.Children[idx].RawTag == 1 {
+		extNode.Children[idx].SemanticLabel = "critical"
+		if len(extNode.Children[idx].Content) > 0 && extNode.Children[idx].Content[0] != 0 {
+			critical = true
+		}
+		idx++
+	}
+
+	var valChild *ASN1Node
+	if idx < len(extNode.Children) {
+		valChild = extNode.Children[idx]
+		valChild.SemanticLabel = "extnValue (扩展内容 OCTET STRING)"
+		valChild.OID = oidStr
+	}
+
+	var asn1OID asn1.ObjectIdentifier
+	_, _ = asn1.Unmarshal(oidChild.FullBytes, &asn1OID)
+	var rawVal []byte
+	if valChild != nil {
+		rawVal = valChild.Content
+	}
+	extDetail := DecodeSingleExtension(pkix.Extension{
+		Id:       asn1OID,
+		Critical: critical,
+		Value:    rawVal,
+	}, occurrence)
+
+	critBadge := ""
+	if critical {
+		critBadge = "[关键] "
+	}
+	if extDetail.Status == ExtensionRawOnly && extDetail.ChineseName == "未知扩展" {
+		extNode.SemanticLabel = fmt.Sprintf("%s未知扩展 (%s)", critBadge, oidStr)
+	} else {
+		extNode.SemanticLabel = fmt.Sprintf("%s%s (%s)", critBadge, extDetail.ChineseName, oidStr)
+	}
+	extNode.InlineSummary = extDetail.Summary
+	extNode.DetailInterpretation = fmt.Sprintf("扩展名称: %s (%s)\nOID: %s | 关键性: %v\n摘要: %s\n\n%s",
+		extDetail.ChineseName, extDetail.EnglishName, oidStr, critical, extDetail.Summary, extDetail.FormattedText)
+
+	if valChild != nil {
+		valChild.DetailInterpretation = extNode.DetailInterpretation
+		if (oidStr == "1.2.156.112562.2.3.2.4" || oidStr == "2.16.840.1.114027.80.6.1") && len(valChild.Children) == 1 {
+			annotateDeltaDescriptorNode(valChild.Children[0])
+		}
+	}
+}
+
+func annotateDeltaDescriptorNode(node *ASN1Node) {
+	if node == nil || node.Class != 0 || node.RawTag != 16 {
+		return
+	}
+	node.SemanticLabel = "DeltaCertificateDescriptor (增量证书描述符)"
+	if delta, err := ParseDeltaCertificateDescriptor(node.FullBytes); err == nil {
+		node.InlineSummary = fmt.Sprintf("序列号 %s | 增量公钥 %s", delta.SerialNumberHex, delta.PublicKey.Summary)
+	}
+
+	children := node.Children
+	cursor := 0
+	if cursor < len(children) && children[cursor].Class == 0 && children[cursor].RawTag == 2 {
+		children[cursor].SemanticLabel = "serialNumber (增量序列号)"
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 0 {
+		annotateAlgorithmIdentifierASN1(children[cursor], "signature [0] (增量签名算法)")
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 1 {
+		annotateDistinguishedNameASN1(children[cursor], "issuer [1] (增量颁发者)")
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 2 {
+		annotateValidityASN1(children[cursor], "validity [2] (增量有效期)")
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 3 {
+		annotateDistinguishedNameASN1(children[cursor], "subject [3] (增量主体)")
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 0 && children[cursor].RawTag == 16 {
+		annotateSPKIASN1(children[cursor], "subjectPublicKeyInfo (增量公钥信息)")
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 2 && children[cursor].RawTag == 4 {
+		extContainer := children[cursor]
+		extContainer.SemanticLabel = "extensions [4] (增量扩展项)"
+		extItems := extContainer.Children
+		if len(extItems) == 1 && extItems[0].Class == 0 && extItems[0].RawTag == 16 &&
+			(len(extItems[0].Children) == 0 || (extItems[0].Children[0].Class == 0 && extItems[0].Children[0].RawTag == 16)) {
+			extItems[0].SemanticLabel = "Extensions"
+			extItems = extItems[0].Children
+		}
+		extContainer.InlineSummary = fmt.Sprintf("共 %d 项增量扩展", len(extItems))
+		for idx, item := range extItems {
+			annotateExtensionASN1(item, idx)
+		}
+		cursor++
+	}
+	if cursor < len(children) && children[cursor].Class == 0 && children[cursor].RawTag == 3 {
+		children[cursor].SemanticLabel = "signatureValue (增量签名值)"
+	}
+}
+
+// ============================================================================
+// 安全辅助解析函数（保留导出与兼容）
+// ============================================================================
+
 func parseBigIntSafe(bytes []byte) (*big.Int, error) {
-	if len(bytes) > 1024 { // 限制大整数大小
+	if len(bytes) > 1024 {
 		return nil, fmt.Errorf("数据过大")
 	}
 	return parseBigInt(bytes)
 }
 
-// parseBitStringSafe 安全的位字符串解析
 func parseBitStringSafe(bytes []byte) (asn1.BitString, error) {
-	if len(bytes) > 10240 { // 限制位字符串大小
+	if len(bytes) > 256*1024 {
 		return asn1.BitString{}, fmt.Errorf("数据过大")
 	}
 	return parseBitString(bytes)
 }
 
-// sm2SignDataSafe 安全的SM2签名解析
 func sm2SignDataSafe(data []byte) (string, string, error) {
 	if len(data) > 1024 {
 		return "", "", fmt.Errorf("数据过大")
 	}
-
 	defer func() {
-		recover() // 防止panic
+		recover()
 	}()
-
 	r, s, err := sm2.SignDataToSignDigit(data)
 	if err != nil {
 		return "", "", err
 	}
-
 	return r.String(), s.String(), nil
 }
 
-// ParseObjectIdentifierSafe 安全的OID解析（导出版本）
+// ParseObjectIdentifierSafe 安全的 OID 解析（导出版本）
 func ParseObjectIdentifierSafe(fullBytes []byte) (string, error) {
 	if len(fullBytes) > 1024 {
 		return "", fmt.Errorf("数据过大")
 	}
-
 	defer func() {
 		recover()
 	}()
@@ -441,106 +960,76 @@ func ParseObjectIdentifierSafe(fullBytes []byte) (string, error) {
 	}
 
 	oidStr := identifier.String()
-
-	// 常见OID的友好名称
-	knownOIDs := map[string]string{
-		"1.2.840.113549.1.1.1":  "RSA",
-		"1.2.840.10045.2.1":     "ECDSA",
-		"1.2.156.10197.1.301":   "SM2",
-		"1.2.840.113549.1.1.11": "SHA256WithRSA",
-		"1.2.840.113549.1.1.5":  "SHA1WithRSA",
-		"1.2.840.10045.4.3.2":   "SHA256WithECDSA",
-		"2.5.4.3":               "commonName",
-		"2.5.4.6":               "countryName",
-		"2.5.4.7":               "localityName",
-		"2.5.4.8":               "stateOrProvinceName",
-		"2.5.4.10":              "organizationName",
-		"2.5.4.11":              "organizationalUnitName",
-	}
-
-	if name, exists := knownOIDs[oidStr]; exists {
+	if name, exists := LookupOIDName(oidStr); exists {
 		return fmt.Sprintf("%s (%s)", name, oidStr), nil
 	}
-
 	return oidStr, nil
 }
 
-// parseObjectIdentifierSafe 安全的OID解析
 func parseObjectIdentifierSafe(fullBytes []byte) (string, error) {
 	return ParseObjectIdentifierSafe(fullBytes)
 }
 
-// parseUTCTimeSafe 安全的UTC时间解析
 func parseUTCTimeSafe(content []byte) (string, error) {
 	if len(content) > 100 {
 		return "", fmt.Errorf("时间数据过长")
 	}
-
 	s := string(content)
 	if !isValidTimeString(s) {
 		return hex.EncodeToString(content), nil
 	}
-
 	defer func() {
 		recover()
 	}()
-
-	parse, err := time.Parse(util.FormatStr, s)
-	if err != nil {
-		return s, nil // 返回原始字符串
+	for _, layout := range []string{"060102150405Z", "0601021504Z", "060102150405-0700", "060102150405", util.FormatStr} {
+		if parse, err := time.Parse(layout, s); err == nil {
+			if len(s) >= 2 && s[0] >= '5' && s[0] <= '6' && parse.Year() >= 2050 {
+				parse = parse.AddDate(-100, 0, 0)
+			}
+			return util.ToBeijingTime(parse).Format(util.DateTime), nil
+		}
 	}
-
-	return parse.Format(util.DateTime), nil
+	return s, nil
 }
 
-// parseGeneralizedTimeSafe 安全的通用时间解析
 func parseGeneralizedTimeSafe(content []byte) (string, error) {
 	if len(content) > 100 {
 		return "", fmt.Errorf("时间数据过长")
 	}
-
 	s := string(content)
 	if !isValidTimeString(s) {
 		return hex.EncodeToString(content), nil
 	}
-
 	defer func() {
 		recover()
 	}()
-
-	// 尝试多种时间格式
 	timeFormats := []string{
 		"20060102150405Z",
+		"20060102150405.999999999Z",
 		"20060102150405-0700",
-		"20060102150405+0700",
+		"20060102150405",
 		util.FormatStr,
 	}
-
 	for _, format := range timeFormats {
 		if parse, err := time.Parse(format, s); err == nil {
-			return parse.Format(util.DateTime), nil
+			return util.ToBeijingTime(parse).Format(util.DateTime), nil
 		}
 	}
-
-	return s, nil // 返回原始字符串
+	return s, nil
 }
 
-// 字符串验证函数
-
-// isValidUTF8 检查是否为有效UTF8
 func isValidUTF8(data []byte) bool {
 	if len(data) > 10240 {
 		return false
 	}
 	for _, b := range data {
-		if b < 32 && b != 9 && b != 10 && b != 13 { // 控制字符检查
+		if b < 32 && b != 9 && b != 10 && b != 13 {
 			return false
 		}
 	}
 	return true
 }
 
-// isPrintableString 检查是否为可打印字符串
 func isPrintableString(data []byte) bool {
 	if len(data) > 10240 {
 		return false
@@ -555,43 +1044,37 @@ func isPrintableString(data []byte) bool {
 	return true
 }
 
-// isIA5String 检查是否为IA5字符串
 func isIA5String(data []byte) bool {
 	if len(data) > 10240 {
 		return false
 	}
 	for _, b := range data {
-		if b > 127 { // IA5只允许7位ASCII
+		if b > 127 {
 			return false
 		}
 	}
 	return true
 }
 
-// isValidTimeString 检查时间字符串格式
 func isValidTimeString(s string) bool {
 	if len(s) < 6 || len(s) > 30 {
 		return false
 	}
-	// 简单检查是否包含数字
 	digitCount := 0
 	for _, r := range s {
 		if r >= '0' && r <= '9' {
 			digitCount++
 		}
 	}
-	return digitCount >= 6 // 至少月6个数字
+	return digitCount >= 6
 }
 
-// 原始解析函数（保留兼容性）
-
 func parseBigInt(bytes []byte) (*big.Int, error) {
-	if err := checkInteger(bytes); err != nil {
-		return nil, err
+	if len(bytes) == 0 {
+		return nil, asn1.StructuralError{Msg: "empty integer"}
 	}
 	ret := new(big.Int)
-	if len(bytes) > 0 && bytes[0]&0x80 == 0x80 {
-		// This is a negative number.
+	if bytes[0]&0x80 == 0x80 {
 		notBytes := make([]byte, len(bytes))
 		for i := range notBytes {
 			notBytes[i] = ^bytes[i]
@@ -609,28 +1092,25 @@ var bigOne = big.NewInt(1)
 
 func checkInteger(bytes []byte) error {
 	if len(bytes) == 0 {
-		return asn1.StructuralError{"empty integer"}
+		return asn1.StructuralError{Msg: "empty integer"}
 	}
 	if len(bytes) == 1 {
 		return nil
 	}
 	if (bytes[0] == 0 && bytes[1]&0x80 == 0) || (bytes[0] == 0xff && bytes[1]&0x80 == 0x80) {
-		return asn1.StructuralError{"integer not minimally-encoded"}
+		return asn1.StructuralError{Msg: "integer not minimally-encoded"}
 	}
 	return nil
 }
 
-// parseBitString parses an ASN.1 bit string from the given byte slice and returns it.
 func parseBitString(bytes []byte) (ret asn1.BitString, err error) {
 	if len(bytes) == 0 {
-		err = asn1.SyntaxError{"zero length BIT STRING"}
+		err = asn1.SyntaxError{Msg: "zero length BIT STRING"}
 		return
 	}
 	paddingBits := int(bytes[0])
-	if paddingBits > 7 ||
-		len(bytes) == 1 && paddingBits > 0 ||
-		bytes[len(bytes)-1]&((1<<bytes[0])-1) != 0 {
-		err = asn1.SyntaxError{"invalid padding bits in BIT STRING"}
+	if paddingBits > 7 || len(bytes) == 1 && paddingBits > 0 {
+		err = asn1.SyntaxError{Msg: "invalid padding bits in BIT STRING"}
 		return
 	}
 	ret.BitLength = (len(bytes)-1)*8 - paddingBits
@@ -647,67 +1127,42 @@ type ManualASN1Node struct {
 	Content   []byte
 }
 
-// parseASN1Manually 通用的手动解析ASN1结构，绕过标准库的严格验证
 func parseASN1Manually(data []byte) (*ManualASN1Node, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("数据太短")
 	}
-
 	var node ManualASN1Node
 	pos := 0
-
-	// 解析tag和class
 	tagByte := data[pos]
 	pos++
 
-	// 提取class (前2位)
 	node.Class = int((tagByte >> 6) & 0x03)
-
-	// 检查是否是复合类型 (第6位)
 	isCompound := (tagByte & 0x20) != 0
-
-	// 提取tag值
 	if (tagByte & 0x1F) == 0x1F {
-		// 长格式tag（多字节），这里简化处理
 		return nil, fmt.Errorf("不支持长格式tag")
 	}
 	node.Tag = int(tagByte & 0x1F)
-
-	// 如果是复合类型，添加32
 	if isCompound {
 		node.Tag += 32
 	}
-
-	// 添加class偏移
 	node.Tag += ClassToNum[node.Class]
 
-	// 解析长度
 	if pos >= len(data) {
 		return nil, fmt.Errorf("数据不足，无法解析长度")
 	}
-
 	lengthByte := data[pos]
 	pos++
 
 	var contentLength int
 	var lengthBytes int
-
 	if (lengthByte & 0x80) == 0 {
-		// 短格式长度
 		contentLength = int(lengthByte)
 		lengthBytes = 1
 	} else {
-		// 长格式长度
 		lengthBytesCount := int(lengthByte & 0x7F)
-		if lengthBytesCount == 0 || lengthBytesCount > 4 {
+		if lengthBytesCount == 0 || lengthBytesCount > 4 || pos+lengthBytesCount > len(data) {
 			return nil, fmt.Errorf("长度字段格式错误")
 		}
-
-		if pos+lengthBytesCount > len(data) {
-			return nil, fmt.Errorf("数据不足，无法读取长度字段")
-		}
-
-		contentLength = 0
 		for i := 0; i < lengthBytesCount; i++ {
 			contentLength = (contentLength << 8) | int(data[pos])
 			pos++
@@ -715,33 +1170,17 @@ func parseASN1Manually(data []byte) (*ManualASN1Node, error) {
 		lengthBytes = 1 + lengthBytesCount
 	}
 
-	// 计算总长度
 	totalLength := 1 + lengthBytes + contentLength
-
-	// 检查数据是否足够
 	if pos+contentLength > len(data) {
-		// 如果数据不足，使用实际可用数据
 		contentLength = len(data) - pos
 		totalLength = pos + contentLength
 	}
-
-	// 提取完整字节
 	node.FullBytes = data[:totalLength]
-
-	// 提取内容
-	if pos+contentLength <= len(data) {
-		node.Content = data[pos : pos+contentLength]
-	} else {
-		node.Content = data[pos:]
-	}
-
+	node.Content = data[pos : pos+contentLength]
 	node.Length = totalLength
-
 	return &node, nil
 }
 
-// parseIA5StringManually 手动解析IA5String，绕过标准库的严格验证
-// 实际上调用通用的parseASN1Manually函数
 func parseIA5StringManually(data []byte) (*ManualASN1Node, error) {
 	return parseASN1Manually(data)
 }

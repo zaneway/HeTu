@@ -143,27 +143,9 @@ func getRevocationReasonText(reason int) string {
 	return fmt.Sprintf("未知原因(%d)", reason)
 }
 
-// formatSignatureAlgorithm 格式化签名算法
+// formatSignatureAlgorithm 格式化签名算法（支持经典算法、国密算法及抗量子算法 OID）
 func formatSignatureAlgorithm(alg pkix.AlgorithmIdentifier) string {
-	// 根据OID返回算法名称
-	oidToName := map[string]string{
-		"1.2.840.113549.1.1.1":  "RSA",
-		"1.2.840.113549.1.1.5":  "SHA1-RSA",
-		"1.2.840.113549.1.1.11": "SHA256-RSA",
-		"1.2.840.113549.1.1.12": "SHA384-RSA",
-		"1.2.840.113549.1.1.13": "SHA512-RSA",
-		"1.2.840.10045.4.1":     "SHA1-ECDSA",
-		"1.2.840.10045.4.3.2":   "SHA256-ECDSA",
-		"1.2.840.10045.4.3.3":   "SHA384-ECDSA",
-		"1.2.840.10045.4.3.4":   "SHA512-ECDSA",
-		"1.2.156.10197.1.501":   "SM3-SM2",
-	}
-
-	oidStr := alg.Algorithm.String()
-	if name, exists := oidToName[oidStr]; exists {
-		return name
-	}
-	return oidStr
+	return AlgorithmDisplayWithOID(alg.Algorithm.String(), alg.Parameters.FullBytes)
 }
 
 // ConvertSerialNumberToBigInt 将序列号字符串转换为大整数（用于比较）

@@ -132,7 +132,7 @@ func createHeader() *fyne.Container {
 
 	// GitHub链接
 	url, _ := url.Parse("https://github.com/zaneway/HeTu")
-	githubLink := widget.NewHyperlink("🌟 访问全球最大的同性交友网站（项目主页）", url)
+	githubLink := widget.NewHyperlink("欢迎访问本工具的开源代码网站", url)
 
 	// 时间显示
 	timeLabel := refreshTimeSeconds()
@@ -275,7 +275,7 @@ func createMainContent(sharedInput *widget.Entry) *fyne.Container {
 // 创建底部状态栏
 func createFooter() *fyne.Container {
 	// 版本信息
-	versionLabel := widget.NewLabel("v1.0.8")
+	versionLabel := widget.NewLabel("v1.0.12")
 	versionLabel.TextStyle = fyne.TextStyle{Italic: true}
 
 	// 状态信息

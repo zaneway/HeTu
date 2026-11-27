@@ -13,25 +13,127 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	. "github.com/zaneway/cain-go/x509"
 )
 
-// 构造解析证书核心图形模块
+// 构造解析证书核心图形模块（分栏速览 + 内嵌交互式 ASN.1 语法树 + 经典平铺总览三合一，完整兼容抗量子证书与增量证书描述符）
 func CertificateStructure(input *widget.Entry) *fyne.Container {
-	structure := container.NewVBox()
-	detail := container.NewVBox()
-	// 为公共输入框设置适当的高度
-	//input := buildInputCertEntry("Please input base64/hex cert")
-
-	//inputCertEntry.Text = "MIICETCCAbWgAwIBAgINKl81oFaaablKOp0YTjAMBggqgRzPVQGDdQUAMGExCzAJBgNVBAYMAkNOMQ0wCwYDVQQKDARCSkNBMSUwIwYDVQQLDBxCSkNBIEFueXdyaXRlIFRydXN0IFNlcnZpY2VzMRwwGgYDVQQDDBNUcnVzdC1TaWduIFNNMiBDQS0xMB4XDTIwMDgxMzIwMTkzNFoXDTIwMTAyNDE1NTk1OVowHjELMAkGA1UEBgwCQ04xDzANBgNVBAMMBuWGr+i9rDBZMBMGByqGSM49AgEGCCqBHM9VAYItA0IABAIF97Sqq0Rv616L2PjFP3xt16QGJLmi+W8Ht+NLHiXntgUey0Nz+ZVnSUKUMzkKuGTikY3h2v7la20b6lpKo8WjgZIwgY8wCwYDVR0PBAQDAgbAMB0GA1UdDgQWBBSxiaS6z4Uguz3MepS2zblkuAF/LTAfBgNVHSMEGDAWgBTMZyRCGsP4rSes0vLlhIEf6cUvrjBABgNVHSAEOTA3MDUGCSqBHIbvMgICAjAoMCYGCCsGAQUFBwIBFhpodHRwOi8vd3d3LmJqY2Eub3JnLmNuL2NwczAMBggqgRzPVQGDdQUAA0gAMEUCIG6n6PG0BOK1EdFcvetQlC+9QhpsTuTui2wkeqWiPKYWAiEAvqR8Z+tSiYR5DIs7SyHJPWZ+sa8brtQL/1jURvHGxU8="
-	// 创建状态标签和进度条
-	statusLabel := widget.NewLabel("准备解析证书...")
+	statusLabel := widget.NewLabel("💡 支持 PEM / Base64 / Hex 单证书或 PKCS#7 证书链，提供「分栏速览」与「内嵌 ASN.1 语法树」双视角")
+	statusLabel.TextStyle = fyne.TextStyle{Italic: true}
 	progressBar := widget.NewProgressBar()
 	progressBar.Hide()
 
-	//确认按钮
+	certSelectorBar := container.NewVBox()
+	certSelectorBar.Hide()
+
+	resultHolder := container.NewStack(
+		container.NewCenter(widget.NewLabel("请输入证书数据后点击「确认」或点击「选择证书文件」开始解析")),
+	)
+
+	renderSingleCertificateTabs := func(cert *helper.ParsedCertificate) fyne.CanvasObject {
+		// 提前构建内嵌交互式 ASN.1 语法树（支持从分栏扩展项一键跳转定位到对应扩展 OID 节点）
+		asn1Root := helper.ParseAsn1(cert.RawDER)
+		asn1Explorer := NewASN1Explorer(asn1Root, len(cert.RawDER))
+
+		asn1Tab := container.NewTabItemWithIcon("🌳 证书 ASN.1 语法树", theme.ZoomInIcon(), asn1Explorer.Container)
+
+		var appTabs *container.AppTabs
+		splitInspector := buildCertSplitInspector(cert, func(extOID string) {
+			if appTabs != nil {
+				appTabs.Select(asn1Tab)
+			}
+			asn1Explorer.SelectOID(extOID)
+		})
+		splitTab := container.NewTabItemWithIcon("📋 分栏速览 (推荐)", theme.ListIcon(), splitInspector)
+
+		// 经典平铺表单视图（保留原有阅读习惯）
+		flatBox := container.NewVBox()
+		keys, values, rawCopyMap := buildParsedCertificateDetail(cert)
+		showCertificateDetailWithRawCopy(keys, values, rawCopyMap, flatBox)
+		if len(cert.ExtensionDetails) > 0 {
+			extKeys, extValues := buildParsedCertificateExtensions(cert)
+			showCertificateExtensions(extKeys, extValues, flatBox)
+		}
+		flatTab := container.NewTabItemWithIcon("📄 平铺总览", theme.DocumentIcon(), container.NewScroll(flatBox))
+
+		appTabs = container.NewAppTabs(splitTab, asn1Tab, flatTab)
+		return appTabs
+	}
+
+	renderParsedContainer := func(containerInfo *helper.DecodedCertContainer) {
+		fyne.Do(func() {
+			statusLabel.SetText("正在解析证书结构、抗量子密钥与扩展项...")
+			progressBar.SetValue(0.6)
+		})
+
+		parsedCerts := make([]*helper.ParsedCertificate, 0, len(containerInfo.CertificatesDER))
+		for idx, certDER := range containerInfo.CertificatesDER {
+			parsed, parseErr := helper.ParseCertificateDetailed(certDER)
+			if parseErr != nil {
+				fyne.Do(func() {
+					progressBar.Hide()
+					dialog.ShowError(fmt.Errorf("第 %d 张证书解析失败: %v", idx+1, parseErr), fyne.CurrentApp().Driver().AllWindows()[0])
+					statusLabel.SetText("证书解析失败")
+				})
+				return
+			}
+			parsedCerts = append(parsedCerts, parsed)
+		}
+
+		fyne.Do(func() {
+			progressBar.Hide()
+			certSelectorBar.RemoveAll()
+
+			if len(parsedCerts) == 1 {
+				certSelectorBar.Hide()
+				cert := parsedCerts[0]
+				statusLabel.SetText(fmt.Sprintf("✅ 解析成功：%s | 公钥: %s | 扩展: %d 项",
+					cert.Subject, cert.PublicKey.Summary, len(cert.ExtensionDetails)))
+				resultHolder.RemoveAll()
+				resultHolder.Add(renderSingleCertificateTabs(cert))
+				resultHolder.Refresh()
+				return
+			}
+
+			// 多证书容器：提供顶部下拉框一键切换查看每张证书的分栏详情与 ASN.1 树
+			options := make([]string, len(parsedCerts))
+			optionToIndex := make(map[string]int, len(parsedCerts))
+			for i, c := range parsedCerts {
+				role := "终端实体"
+				if c.IsCA {
+					if c.Subject == c.Issuer {
+						role = "根 CA"
+					} else {
+						role = "中间 CA"
+					}
+				}
+				opt := fmt.Sprintf("证书 #%d [%s] — %s (%s)", i+1, role, c.Subject, c.PublicKey.Summary)
+				options[i] = opt
+				optionToIndex[opt] = i
+			}
+
+			selector := widget.NewSelect(options, func(selected string) {
+				if idx, ok := optionToIndex[selected]; ok {
+					resultHolder.RemoveAll()
+					resultHolder.Add(renderSingleCertificateTabs(parsedCerts[idx]))
+					resultHolder.Refresh()
+				}
+			})
+			certSelectorBar.Add(container.NewBorder(
+				nil, nil,
+				widget.NewLabelWithStyle(fmt.Sprintf("📦 %s (共 %d 张证书):", containerInfo.Format, len(parsedCerts)), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+				nil,
+				selector,
+			))
+			certSelectorBar.Show()
+			statusLabel.SetText(fmt.Sprintf("✅ 已解析容器 %s，共包含 %d 张证书，可通过下方下拉框切换查看", containerInfo.Format, len(parsedCerts)))
+			selector.SetSelected(options[0])
+		})
+	}
+
 	confirm := widget.NewButtonWithIcon("确认", theme.ConfirmIcon(), func() {
 		inputCert := strings.TrimSpace(input.Text)
 		if inputCert == "" {
@@ -39,253 +141,482 @@ func CertificateStructure(input *widget.Entry) *fyne.Container {
 			return
 		}
 
-		// 保存到历史记录
-		if inputCert != "" {
-			util.GetHistoryDB().AddHistory("🏆 证书解析", inputCert)
-
-			// 刷新历史记录下拉框
-			if historyManager := GetGlobalHistoryManager(); historyManager != nil {
-				historyManager.LoadHistoryForTab("🏆 证书解析")
-			}
+		util.GetHistoryDB().AddHistory("🏆 证书解析", inputCert)
+		if historyManager := GetGlobalHistoryManager(); historyManager != nil {
+			historyManager.LoadHistoryForTab("🏆 证书解析")
 		}
 
-		// 清除旧内容并显示进度
-		detail.RemoveAll()
-		statusLabel.SetText("正在解析证书...")
+		statusLabel.SetText("正在解码证书容器...")
 		progressBar.Show()
-		progressBar.SetValue(0.1)
-		detail.Add(statusLabel)
-		detail.Add(progressBar)
-		detail.Refresh()
+		progressBar.SetValue(0.2)
 
-		// 在后台 goroutine 中执行解析操作
 		go func() {
-			fyne.Do(func() {
-				statusLabel.SetText("正在解码证书数据...")
-				progressBar.SetValue(0.3)
-			})
-
-			// 尝试Base64解码
-			var decodeCert []byte
-			var err error
-			var isPEMFormat bool
-
-			// 检查是否是PEM格式（更严格的检查）
-			trimmedInput := strings.TrimSpace(inputCert)
-			if strings.HasPrefix(trimmedInput, "-----BEGIN CERTIFICATE-----") ||
-				strings.HasPrefix(trimmedInput, "-----BEGIN X509 CERTIFICATE-----") ||
-				strings.Contains(trimmedInput, "-----BEGIN CERTIFICATE-----") {
-				isPEMFormat = true
-				// 尝试处理PEM格式证书
-				decodeCert, err = parsePEMCertificate(inputCert)
-				if err != nil {
-					// PEM解析失败，回退到Base64/Hex解码
-					fyne.Do(func() {
-						statusLabel.SetText("PEM解析失败，尝试Base64/Hex解码...")
-					})
-					isPEMFormat = false
-				}
-			}
-
-			// 如果不是PEM格式，或者PEM解析失败，尝试Base64/Hex解码
-			if !isPEMFormat {
-				// 清理输入数据，移除空格和换行符
-				cleanedInput := cleanInputData(inputCert)
-
-				// 尝试Base64解码（支持多种Base64格式）
-				decodeCert, err = base64.StdEncoding.DecodeString(cleanedInput)
-				if err != nil {
-					// 尝试URL-safe Base64
-					decodeCert, err = base64.URLEncoding.DecodeString(cleanedInput)
-					if err != nil {
-						// 尝试添加填充后解码
-						cleanedWithPadding := addBase64Padding(cleanedInput)
-						decodeCert, err = base64.StdEncoding.DecodeString(cleanedWithPadding)
-						if err != nil {
-							// 如果Base64失败，尝试Hex解码
-							decodeCert, err = hex.DecodeString(cleanedInput)
-							if err != nil {
-								fyne.Do(func() {
-									progressBar.Hide()
-									dialog.ShowError(fmt.Errorf("无法解码输入数据，请确保输入的是有效的Base64、Hex或PEM格式证书数据\n\n输入数据长度: %d\n清理后数据长度: %d\n\nBase64错误: %v\nHex错误: %v\n\n提示：如果数据是Base64编码，请确保数据完整且格式正确", len(inputCert), len(cleanedInput), err, err), fyne.CurrentApp().Driver().AllWindows()[0])
-									statusLabel.SetText("数据解码失败")
-								})
-								return
-							}
-						}
-					}
-				}
-			}
-
-			// 验证解码后的数据长度
-			if len(decodeCert) < 50 { // 证书通常至少有几百字节
-				fyne.Do(func() {
-					progressBar.Hide()
-					dialog.ShowError(fmt.Errorf("解码后的数据太短（%d 字节），不像是有效的证书数据", len(decodeCert)), fyne.CurrentApp().Driver().AllWindows()[0])
-					statusLabel.SetText("数据长度不足")
-				})
-				return
-			}
-
-			fyne.Do(func() {
-				statusLabel.SetText("正在解析证书结构...")
-				progressBar.SetValue(0.6)
-			})
-
-			// 解析证书
-			certificate, err := helper.ParseCertificate(decodeCert)
+			containerInfo, err := helper.DecodeCertificateContainer(inputCert)
 			if err != nil {
 				fyne.Do(func() {
 					progressBar.Hide()
-					dialog.ShowError(fmt.Errorf("证书解析失败: %v", err), fyne.CurrentApp().Driver().AllWindows()[0])
-					statusLabel.SetText("证书解析失败")
+					dialog.ShowError(fmt.Errorf("证书数据解码失败:\n%v", err), fyne.CurrentApp().Driver().AllWindows()[0])
+					statusLabel.SetText("数据解码失败")
 				})
 				return
 			}
-
-			fyne.Do(func() {
-				statusLabel.SetText("正在构建证书详情...")
-				progressBar.SetValue(0.8)
-			})
-
-			//构造证书解析详情
-			keys, value := buildCertificateDetail(certificate)
-
-			// 更新UI显示结果
-			fyne.Do(func() {
-				statusLabel.SetText("正在显示结果...")
-				progressBar.SetValue(0.9)
-
-				//展示证书详情
-				detail.RemoveAll()
-				showCertificateDetail(keys, value, detail)
-
-				// 解析并展示证书扩展项
-				if len(certificate.Extensions) > 0 {
-					extensionKeys, extensionValues := buildCertificateExtensions(certificate)
-					showCertificateExtensions(extensionKeys, extensionValues, detail)
-				}
-
-				progressBar.Hide()
-				detail.Refresh()
-			})
+			renderParsedContainer(containerInfo)
 		}()
 	})
-	//清除按钮
-	clear := buildButton("清除", theme.CancelIcon(), func() {
-		input.Text = ""
-		input.Refresh()
+
+	selectFileBtn := buildButton("选择证书文件", theme.FolderOpenIcon(), func() {
+		win := fyne.CurrentApp().Driver().AllWindows()[0]
+		fileDialog := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+			if err != nil {
+				dialog.ShowError(fmt.Errorf("打开文件失败: %v", err), win)
+				return
+			}
+			if reader == nil {
+				return
+			}
+			defer reader.Close()
+
+			data := make([]byte, 0, 4096)
+			buf := make([]byte, 4096)
+			for {
+				n, readErr := reader.Read(buf)
+				if n > 0 {
+					data = append(data, buf[:n]...)
+				}
+				if readErr != nil {
+					break
+				}
+			}
+
+			if util.IsASCIIOrChinese(data) {
+				input.SetText(string(data))
+			} else {
+				input.SetText(util.Base64EncodeToString(data))
+			}
+
+			statusLabel.SetText("正在解析所选证书文件...")
+			progressBar.Show()
+			progressBar.SetValue(0.2)
+
+			go func() {
+				containerInfo, decErr := helper.DecodeBinaryCertContainer(data)
+				if decErr != nil {
+					fyne.Do(func() {
+						progressBar.Hide()
+						dialog.ShowError(fmt.Errorf("解析证书文件失败:\n%v", decErr), win)
+						statusLabel.SetText("文件解析失败")
+					})
+					return
+				}
+				renderParsedContainer(containerInfo)
+			}()
+		}, win)
+		fileDialog.SetFilter(storage.NewExtensionFileFilter([]string{".cer", ".crt", ".der", ".pem", ".p7b", ".p7c"}))
+		fileDialog.Show()
 	})
 
-	//对所有按钮进行表格化
-	allButton := container.New(layout.NewGridLayout(2), confirm, clear)
-	// 不添加全局输入框，它已经在主界面的固定位置
-	// structure.Add(input)
-	structure.Add(allButton)
-	structure.Add(detail)
+	clear := buildButton("清除", theme.CancelIcon(), func() {
+		input.SetText("")
+		certSelectorBar.Hide()
+		resultHolder.RemoveAll()
+		resultHolder.Add(container.NewCenter(widget.NewLabel("请输入证书数据后点击「确认」或点击「选择证书文件」开始解析")))
+		resultHolder.Refresh()
+		statusLabel.SetText("💡 支持 PEM / Base64 / Hex 单证书或 PKCS#7 证书链，提供「分栏速览」与「内嵌 ASN.1 语法树」双视角")
+		progressBar.Hide()
+	})
 
-	// 使用带滚动条的容器包装
-	scrollContainer := container.NewScroll(structure)
-	scrollContainer.SetMinSize(fyne.NewSize(600, 400))
-	return container.NewMax(scrollContainer)
+	allButton := container.New(layout.NewGridLayout(3), confirm, selectFileBtn, clear)
+	topArea := container.NewVBox(
+		allButton,
+		statusLabel,
+		progressBar,
+		certSelectorBar,
+		widget.NewSeparator(),
+	)
+
+	return container.NewBorder(topArea, nil, nil, nil, resultHolder)
+}
+
+type certInspectorItem struct {
+	title       string
+	shortValue  string
+	fullText    string
+	rawHex      string
+	oid         string
+	isExtension bool
+	isCritical  bool
+}
+
+// buildCertSplitInspector 构造仿 Windows / CertGlass 的左列表 + 右详情分栏证书检查器
+func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(oid string)) fyne.CanvasObject {
+	var allItems []certInspectorItem
+
+	addBasic := func(title, shortVal, fullVal, rawHex, oid string) {
+		if fullVal == "" {
+			fullVal = shortVal
+		}
+		allItems = append(allItems, certInspectorItem{
+			title:      title,
+			shortValue: shortVal,
+			fullText:   fullVal,
+			rawHex:     rawHex,
+			oid:        oid,
+		})
+	}
+
+	nbStr := util.ToBeijingTime(cert.NotBefore).Format(util.DateTime) + " (CST)"
+	naStr := util.ToBeijingTime(cert.NotAfter).Format(util.DateTime) + " (CST)"
+	spkiB64 := base64.StdEncoding.EncodeToString(cert.PublicKey.RawSPKI)
+
+	addBasic("📌 版本 (Version)", fmt.Sprintf("v%d", cert.Version), fmt.Sprintf("X.509 版本: v%d", cert.Version), "", "")
+	addBasic("🔢 序列号 (SerialNumber)", cert.SerialNumberHex,
+		fmt.Sprintf("十六进制小写: %s\n十六进制大写: %s\n分组展示:\n%s",
+			strings.ToLower(cert.SerialNumberHex), strings.ToUpper(cert.SerialNumberHex), helper.FormatHexBlock(cert.SerialNumberBytes, false)),
+		cert.SerialNumberHex, "")
+	addBasic("👤 主体 (Subject)", cert.Subject, "主体专有名称 (Subject DN):\n"+cert.Subject, hex.EncodeToString(cert.RawSubject), "")
+	addBasic("🏛️ 颁发者 (Issuer)", cert.Issuer, "颁发者专有名称 (Issuer DN):\n"+cert.Issuer, hex.EncodeToString(cert.RawIssuer), "")
+	addBasic("🕒 生效时间 (NotBefore)", nbStr, nbStr, "", "")
+	addBasic("🕒 失效时间 (NotAfter)", naStr, naStr, "", "")
+	addBasic("✍️ 签名算法 (SignatureAlg)", cert.SignatureAlgorithm.Display,
+		fmt.Sprintf("签名算法: %s\nOID: %s", cert.SignatureAlgorithm.Name, cert.SignatureAlgorithm.OID),
+		"", cert.SignatureAlgorithm.OID)
+	addBasic("🔐 公钥算法 (PublicKeyAlg)", cert.PublicKeyAlgorithm.Display,
+		fmt.Sprintf("公钥算法: %s\nOID: %s", cert.PublicKeyAlgorithm.Name, cert.PublicKeyAlgorithm.OID),
+		"", cert.PublicKeyAlgorithm.OID)
+	addBasic("🔑 公钥信息 (PublicKey)", cert.PublicKey.Summary,
+		fmt.Sprintf("公钥摘要: %s\nSPKI (Base64):\n%s\n\n%s", cert.PublicKey.Summary, spkiB64, cert.PublicKey.ExtraDetail),
+		hex.EncodeToString(cert.PublicKey.KeyBytes), cert.PublicKeyAlgorithm.OID)
+	addBasic("🔏 签名值 (Signature)", fmt.Sprintf("%d 字节", len(cert.SignatureBytes)),
+		fmt.Sprintf("签名长度: %d 字节\n\n%s", len(cert.SignatureBytes), helper.FormatHexBlock(cert.SignatureBytes, false)),
+		hex.EncodeToString(cert.SignatureBytes), "")
+	addBasic("🆔 指纹 (SHA-256 / SHA-1)", cert.SHA256Fingerprint,
+		fmt.Sprintf("SHA-256 指纹:\n  %s\n\nSHA-1 指纹:\n  %s", cert.SHA256Fingerprint, cert.SHA1Fingerprint),
+		strings.ToLower(cert.SHA256Fingerprint), "")
+
+	if len(cert.Diagnostics) > 0 {
+		addBasic("ℹ️ 解析说明", fmt.Sprintf("%d 条提示", len(cert.Diagnostics)), strings.Join(cert.Diagnostics, "\n\n"), "", "")
+	}
+
+	for _, ext := range cert.ExtensionDetails {
+		icon := "🧩"
+		if ext.OID == "1.2.156.112562.2.3.2.4" || ext.OID == "2.16.840.1.114027.80.6.1" {
+			icon = "🧬"
+		} else if ext.Critical {
+			icon = "⚠️"
+		}
+		critPrefix := ""
+		if ext.Critical {
+			critPrefix = "[关键] "
+		}
+		nameTitle := ext.ChineseName
+		if ext.Status == helper.ExtensionRawOnly && ext.ChineseName == "未知扩展" {
+			nameTitle = ext.OID
+		}
+		title := fmt.Sprintf("%s %s%s", icon, critPrefix, nameTitle)
+
+		var detailText strings.Builder
+		detailText.WriteString(fmt.Sprintf("扩展名称: %s (%s)\nOID: %s | 关键扩展 (Critical): %v\n摘要: %s\n",
+			ext.ChineseName, ext.EnglishName, ext.OID, ext.Critical, ext.Summary))
+		if ext.FormattedText != "" {
+			detailText.WriteString("\n" + ext.FormattedText)
+		}
+
+		allItems = append(allItems, certInspectorItem{
+			title:       title,
+			shortValue:  ext.Summary,
+			fullText:    detailText.String(),
+			rawHex:      hex.EncodeToString(ext.RawValue),
+			oid:         ext.OID,
+			isExtension: true,
+			isCritical:  ext.Critical,
+		})
+	}
+
+	filtered := make([]certInspectorItem, len(allItems))
+	copy(filtered, allItems)
+
+	detailHeader := widget.NewLabel("选择左侧字段查看完整解析详情")
+	detailHeader.TextStyle = fyne.TextStyle{Bold: true}
+	detailHeader.Wrapping = fyne.TextWrapWord
+
+	detailEntry := widget.NewMultiLineEntry()
+	detailEntry.Wrapping = fyne.TextWrapWord
+
+	var currentItem *certInspectorItem
+	jumpASN1Btn := widget.NewButtonWithIcon("🌳 在 ASN.1 语法树中定位", theme.ZoomInIcon(), func() {
+		if currentItem != nil && currentItem.oid != "" && onJumpToASN1 != nil {
+			onJumpToASN1(currentItem.oid)
+		}
+	})
+	jumpASN1Btn.Hide()
+
+	copyRawBtn := widget.NewButtonWithIcon("复制原始Hex", theme.ContentCopyIcon(), func() {
+		if currentItem != nil && currentItem.rawHex != "" {
+			fyne.CurrentApp().Driver().AllWindows()[0].Clipboard().SetContent(currentItem.rawHex)
+		}
+	})
+	copyTextBtn := widget.NewButtonWithIcon("复制详情文本", theme.ContentCopyIcon(), func() {
+		if detailEntry.Text != "" {
+			fyne.CurrentApp().Driver().AllWindows()[0].Clipboard().SetContent(detailEntry.Text)
+		}
+	})
+
+	showItem := func(it certInspectorItem) {
+		cp := it
+		currentItem = &cp
+		if it.oid != "" {
+			detailHeader.SetText(fmt.Sprintf("%s  (%s)", it.title, it.oid))
+			jumpASN1Btn.Show()
+		} else {
+			detailHeader.SetText(it.title)
+			jumpASN1Btn.Hide()
+		}
+		if it.rawHex != "" {
+			copyRawBtn.Show()
+		} else {
+			copyRawBtn.Hide()
+		}
+
+		text := truncateLargeDisplayText(it.fullText, 50000)
+		detailEntry.OnChanged = nil
+		detailEntry.SetText(text)
+		expected := text
+		detailEntry.OnChanged = func(s string) {
+			if s == expected {
+				return
+			}
+			detailEntry.SetText(expected)
+		}
+	}
+
+	list := widget.NewList(
+		func() int { return len(filtered) },
+		func() fyne.CanvasObject {
+			nameLbl := widget.NewLabel("Field")
+			nameLbl.TextStyle = fyne.TextStyle{Bold: true}
+			nameLbl.Truncation = fyne.TextTruncateEllipsis
+			valLbl := widget.NewLabel("Summary")
+			valLbl.Truncation = fyne.TextTruncateEllipsis
+			return container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(185, 28), nameLbl), nil, valLbl)
+		},
+		func(id widget.ListItemID, obj fyne.CanvasObject) {
+			if id < 0 || id >= len(filtered) {
+				return
+			}
+			it := filtered[id]
+			border := obj.(*fyne.Container)
+			nameWrap := border.Objects[1].(*fyne.Container)
+			nameLbl := nameWrap.Objects[0].(*widget.Label)
+			valLbl := border.Objects[0].(*widget.Label)
+			nameLbl.SetText(it.title)
+			valLbl.SetText(it.shortValue)
+		},
+	)
+
+	list.OnSelected = func(id widget.ListItemID) {
+		if id >= 0 && id < len(filtered) {
+			showItem(filtered[id])
+		}
+	}
+
+	// 顶部筛选 + 搜索栏
+	filterMode := "全部"
+	searchBox := widget.NewEntry()
+	searchBox.SetPlaceHolder("🔍 搜索字段 / OID / 内容...")
+
+	applyListFilter := func() {
+		q := strings.TrimSpace(strings.ToLower(searchBox.Text))
+		filtered = filtered[:0]
+		for _, it := range allItems {
+			switch filterMode {
+			case "仅扩展项":
+				if !it.isExtension {
+					continue
+				}
+			case "关键扩展":
+				if !it.isExtension || !it.isCritical {
+					continue
+				}
+			}
+			if q != "" {
+				blob := strings.ToLower(it.title + " " + it.shortValue + " " + it.oid + " " + it.fullText)
+				if !strings.Contains(blob, q) {
+					continue
+				}
+			}
+			filtered = append(filtered, it)
+		}
+		list.Refresh()
+		if len(filtered) > 0 {
+			list.Select(0)
+		}
+	}
+
+	filterSelect := widget.NewSelect([]string{"全部", "仅扩展项", "关键扩展"}, func(sel string) {
+		filterMode = sel
+		applyListFilter()
+	})
+	filterSelect.Selected = "全部"
+	searchBox.OnChanged = func(string) { applyListFilter() }
+
+	leftTopBar := container.NewBorder(nil, nil, filterSelect, nil, searchBox)
+	leftPanel := container.NewBorder(container.NewVBox(leftTopBar, widget.NewSeparator()), nil, nil, nil, list)
+
+	rightBottomBar := container.NewVBox(
+		widget.NewSeparator(),
+		container.NewAdaptiveGrid(3, jumpASN1Btn, copyTextBtn, copyRawBtn),
+	)
+	rightPanel := container.NewBorder(
+		container.NewVBox(detailHeader, widget.NewSeparator()),
+		rightBottomBar,
+		nil, nil,
+		detailEntry,
+	)
+
+	split := container.NewHSplit(
+		wrapFlexibleSplitPane(leftPanel, 160),
+		wrapFlexibleSplitPane(rightPanel, 160),
+	)
+	split.SetOffset(0.45)
+
+	if len(filtered) > 0 {
+		list.Select(0)
+		showItem(filtered[0])
+	}
+	return split
+}
+
+// buildParsedCertificateDetail 构建支持抗量子算法与完整密钥信息的证书详情映射
+func buildParsedCertificateDetail(cert *helper.ParsedCertificate) (keys []string, certDetail map[string]string, fullRawMap map[string]string) {
+	certDetail = make(map[string]string)
+	fullRawMap = make(map[string]string)
+
+	keys = []string{
+		"Version",
+		"SerialNumber",
+		"SubjectName",
+		"IssueName",
+		"NotBefore",
+		"NotAfter",
+		"SignatureAlgorithm",
+		"PublicKeyAlgorithm",
+		"PublicKeySummary",
+		"PublicKeyDetail",
+		"PublicKey",
+		"Signature",
+		"SHA256Fingerprint",
+	}
+
+	certDetail["Version"] = fmt.Sprintf("v%d", cert.Version)
+	certDetail["SerialNumber"] = cert.SerialNumberHex
+	certDetail["SubjectName"] = cert.Subject
+	certDetail["IssueName"] = cert.Issuer
+	certDetail["NotBefore"] = util.ToBeijingTime(cert.NotBefore).Format(util.DateTime) + " (CST)"
+	certDetail["NotAfter"] = util.ToBeijingTime(cert.NotAfter).Format(util.DateTime) + " (CST)"
+	certDetail["SignatureAlgorithm"] = cert.SignatureAlgorithm.Display
+	certDetail["PublicKeyAlgorithm"] = cert.PublicKeyAlgorithm.Display
+	certDetail["PublicKeySummary"] = cert.PublicKey.Summary
+
+	pubDetailText := cert.PublicKey.ExtraDetail
+	fullRawMap["PublicKeyDetail"] = hex.EncodeToString(cert.PublicKey.KeyBytes)
+	certDetail["PublicKeyDetail"] = truncateLargeDisplayText(pubDetailText, 8000)
+
+	spkiB64 := base64.StdEncoding.EncodeToString(cert.PublicKey.RawSPKI)
+	fullRawMap["PublicKey"] = spkiB64
+	certDetail["PublicKey"] = spkiB64
+
+	sigFullHex := hex.EncodeToString(cert.SignatureBytes)
+	fullRawMap["Signature"] = sigFullHex
+	sigFormatted := fmt.Sprintf("签名字节数: %d 字节\n%s", len(cert.SignatureBytes), helper.FormatHexBlock(cert.SignatureBytes, false))
+	certDetail["Signature"] = truncateLargeDisplayText(sigFormatted, 8000)
+
+	certDetail["SHA256Fingerprint"] = cert.SHA256Fingerprint
+
+	if len(cert.Diagnostics) > 0 {
+		keys = append(keys, "Diagnostics")
+		certDetail["Diagnostics"] = strings.Join(cert.Diagnostics, "\n")
+	}
+
+	return keys, certDetail, fullRawMap
+}
+
+func truncateLargeDisplayText(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + fmt.Sprintf("\n... (内容较长已折叠，总长 %d 字符，点击下方「复制原始Hex」可复制完整数据)", len(s))
+}
+
+// buildParsedCertificateExtensions 构建结构化中文扩展展示映射（保持出现顺序并支持重复 OID）
+func buildParsedCertificateExtensions(cert *helper.ParsedCertificate) (keys []string, certExtensions map[string]string) {
+	certExtensions = make(map[string]string)
+	keys = make([]string, 0, len(cert.ExtensionDetails))
+	usedLabels := make(map[string]int)
+
+	for _, ext := range cert.ExtensionDetails {
+		var label string
+		if ext.Status == helper.ExtensionRawOnly && ext.ChineseName == "未知扩展" {
+			label = fmt.Sprintf("未知扩展 (%s)", ext.OID)
+		} else {
+			label = fmt.Sprintf("%s / %s (%s)", ext.ChineseName, ext.EnglishName, ext.OID)
+		}
+		usedLabels[label]++
+		if usedLabels[label] > 1 {
+			label = fmt.Sprintf("%s #%d", label, usedLabels[label])
+		}
+
+		keys = append(keys, label)
+
+		var valBuilder strings.Builder
+		if ext.Critical {
+			valBuilder.WriteString("[Critical / 关键扩展] ")
+		}
+		valBuilder.WriteString("摘要: " + ext.Summary)
+		if ext.FormattedText != "" && ext.FormattedText != ext.Summary {
+			maxExtChars := 8000
+			if ext.OID == "1.2.156.112562.2.3.2.4" || ext.OID == "2.16.840.1.114027.80.6.1" {
+				maxExtChars = 40000
+			}
+			valBuilder.WriteString("\n" + truncateLargeDisplayText(ext.FormattedText, maxExtChars))
+		}
+		certExtensions[label] = valBuilder.String()
+	}
+
+	return keys, certExtensions
 }
 
 func buildCertificateDetail(certificate *Certificate) (keys []string, certDetail map[string]string) {
+	if certificate != nil && len(certificate.Raw) > 0 {
+		if parsed, err := helper.ParseCertificateDetailed(certificate.Raw); err == nil {
+			k, d, _ := buildParsedCertificateDetail(parsed)
+			return k, d
+		}
+	}
+
 	certDetail = make(map[string]string)
-	//有序的key放切片，值对应在map
 	keys = []string{"SerialNumber", "SubjectName", "IssueName", "NotBefore", "NotAfter", "PublicKey", "PublicKeyAlgorithm", "SignatureAlgorithm"}
-	//SerialNumber
 	certDetail[keys[0]] = hex.EncodeToString(certificate.SerialNumber.Bytes())
-	//SubjectName
 	certDetail[keys[1]] = certificate.Subject.String()
-	//IssueName
 	certDetail[keys[2]] = certificate.Issuer.String()
-	//NotBefore
 	certDetail[keys[3]] = util.ToBeijingTime(certificate.NotBefore).String()
-	//NotAfter
 	certDetail[keys[4]] = util.ToBeijingTime(certificate.NotAfter).String()
-	//PublicKeyAlgorithm
 	certDetail[keys[5]] = base64.StdEncoding.EncodeToString(certificate.RawSubjectPublicKeyInfo)
-	//PublicKey Alg
 	certDetail[keys[6]] = ParsePublicKeyAlg(certificate.PublicKeyAlgorithm)
-	//SignatureAlgorithm
-	//.String()被重构
 	certDetail[keys[7]] = certificate.SignatureAlgorithm.String()
-	//KeyUsage
-	//certDetail[keys[8]] = helper.ParseKeyUsage(certificate.KeyUsage)
 
 	return keys, certDetail
 }
 
-// 解析证书扩展项
+// 解析证书扩展项（兼容旧签名，内部委托统一扩展解码器）
 func buildCertificateExtensions(certificate *Certificate) (keys []string, certExtensions map[string]string) {
-	certExtensions = make(map[string]string)
-	keys = make([]string, 0)
-
-	// OID到名称的映射
-	oidToName := map[string]string{
-		"2.5.29.14":         "Subject Key Identifier",
-		"2.5.29.15":         "Key Usage",
-		"2.5.29.17":         "Subject Alternative Name",
-		"2.5.29.19":         "Basic Constraints",
-		"2.5.29.31":         "CRL Distribution Points",
-		"2.5.29.32":         "Certificate Policies",
-		"2.5.29.35":         "Authority Key Identifier",
-		"2.5.29.37":         "Extended Key Usage",
-		"1.3.6.1.5.5.7.1.1": "Authority Information Access",
+	if certificate != nil && len(certificate.Raw) > 0 {
+		if parsed, err := helper.ParseCertificateDetailed(certificate.Raw); err == nil {
+			return buildParsedCertificateExtensions(parsed)
+		}
 	}
-
-	for i, ext := range certificate.Extensions {
-		// 获取扩展项的OID
-		oidStr := ext.Id.String()
-
-		// 根据OID获取扩展项名称
-		name, exists := oidToName[oidStr]
-		if !exists {
-			name = fmt.Sprintf("Extension %d (%s)", i+1, oidStr)
-		} else {
-			name = fmt.Sprintf("%s (%s)", name, oidStr)
-		}
-
-		// 添加到keys切片中
-		keys = append(keys, name)
-
-		// 根据OID类型解析扩展项值
-		var value string
-		switch oidStr {
-		case "2.5.29.32": // Certificate Policies
-			value = parseCertificatePolicies(ext.Value)
-		case "2.5.29.14": // Subject Key Identifier
-			value = parseSubjectKeyIdentifier(ext.Value)
-		case "2.5.29.35": // Authority Key Identifier
-			value = parseAuthorityKeyIdentifier(ext.Value)
-		case "2.5.29.19": // Basic Constraints
-			value = parseBasicConstraints(ext.Value)
-		case "2.5.29.15": // Key Usage
-			value = parseKeyUsage(ext.Value)
-		case "2.5.29.31": // CRL Distribution Points
-			value = parseCRLDistributionPoints(ext.Value)
-		case "2.5.29.37": // Extended Key Usage
-			value = parseExtendedKeyUsage(ext.Value)
-		case "1.3.6.1.5.5.7.1.1": // Authority Information Access
-			value = parseAuthorityInformationAccess(ext.Value)
-		default:
-			// 默认情况下，将扩展项的值转换为十六进制字符串
-			value = hex.EncodeToString(ext.Value)
-			if len(value) > 1000 {
-				value = value[:1000] + "...(已截断)"
-			}
-		}
-
-		// 如果是关键扩展项，添加标记
-		if ext.Critical {
-			value = "[Critical] " + value
-		}
-
-		certExtensions[name] = value
-	}
-
-	return keys, certExtensions
+	details := helper.DecodeCertificateExtensions(certificate.Extensions)
+	dummy := &helper.ParsedCertificate{ExtensionDetails: details}
+	return buildParsedCertificateExtensions(dummy)
 }
 
 // 解析证书策略扩展项
@@ -1208,55 +1539,96 @@ func (p *AuthorityInfoAccessParser) deduplicate(accessInfos []AuthorityAccessInf
 
 // 将证书详情以表格的形式添加在最后
 func showCertificateDetail(orderKeys []string, certDetail map[string]string, box *fyne.Container) {
+	showCertificateDetailWithRawCopy(orderKeys, certDetail, nil, box)
+}
+
+func showCertificateDetailWithRawCopy(orderKeys []string, certDetail map[string]string, fullRawMap map[string]string, box *fyne.Container) {
+	fieldDisplayLabels := map[string]string{
+		"Version":            "Version (版本)",
+		"SerialNumber":       "SerialNumber (序列号)",
+		"SubjectName":        "Subject (主体)",
+		"IssueName":          "Issuer (颁发者)",
+		"NotBefore":          "NotBefore (生效时间)",
+		"NotAfter":           "NotAfter (失效时间)",
+		"SignatureAlgorithm": "SignatureAlg (签名算法)",
+		"PublicKeyAlgorithm": "PublicKeyAlg (公钥算法)",
+		"PublicKeySummary":   "PublicKeyInfo (公钥摘要)",
+		"PublicKeyDetail":    "PublicKeyRaw (公钥详情)",
+		"PublicKey":          "SPKI (Base64)",
+		"Signature":          "Signature (签名值)",
+		"SHA256Fingerprint":  "SHA-256 指纹",
+		"Diagnostics":        "解析说明",
+	}
+
 	for _, orderKey := range orderKeys {
-		key := widget.NewLabel(orderKey)
+		labelText := orderKey
+		if friendly, ok := fieldDisplayLabels[orderKey]; ok {
+			labelText = friendly
+		}
+		key := widget.NewLabel(labelText)
 		data := certDetail[orderKey]
 		var value *widget.Entry
-		if len(data) > 100 {
+		if len(data) > 100 || strings.Contains(data, "\n") {
 			value = widget.NewMultiLineEntry()
 			value.Wrapping = fyne.TextWrapWord
-			// 为多行输入框设置最小高度
-			value.Resize(fyne.NewSize(400, 100))
+			if strings.Contains(orderKey, "1.2.156.112562.2.3.2.4") || strings.Contains(orderKey, "2.16.840.1.114027.80.6.1") {
+				value.SetMinRowsVisible(14)
+			}
+			value.Resize(fyne.NewSize(400, 110))
 		} else {
 			value = widget.NewEntry()
-			// 不对单行Entry设置Wrapping属性，避免Fyne错误
 		}
 		value.SetText(data)
-		//防止值被修改
-		value.OnChanged = func(s string) {
-			text := certDetail[key.Text]
-			value.SetText(text)
-		}
 
-		realKey := container.New(layout.NewGridWrapLayout(fyne.Size{150, 30}), key)
+		realKey := container.New(layout.NewGridWrapLayout(fyne.Size{190, 30}), key)
 
 		// SerialNumber 需要添加切换大小写按钮
 		if orderKey == "SerialNumber" {
-			isUpper := true
-			skipOnChanged := false
+			isUpper := false
+			currentAllowed := data
 			toggleBtn := widget.NewButton("切换大小写", func() {
-				skipOnChanged = true
 				if isUpper {
-					value.SetText(strings.ToUpper(value.Text))
+					currentAllowed = strings.ToLower(currentAllowed)
 					isUpper = false
 				} else {
-					value.SetText(strings.ToLower(value.Text))
+					currentAllowed = strings.ToUpper(currentAllowed)
 					isUpper = true
 				}
+				value.SetText(currentAllowed)
 			})
-			//防止值被修改，但切换大小写时跳过
 			value.OnChanged = func(s string) {
-				if skipOnChanged {
-					skipOnChanged = false
+				if s == currentAllowed {
 					return
 				}
-				text := certDetail[key.Text]
-				value.SetText(text)
+				value.SetText(currentAllowed)
 			}
-			valueContainer := container.NewVBox(value, toggleBtn)
+			valueContainer := container.NewVBox(value, container.NewHBox(toggleBtn, layout.NewSpacer()))
+			line := container.New(layout.NewFormLayout(), realKey, valueContainer)
+			box.Add(line)
+		} else if fullRawMap != nil && fullRawMap[orderKey] != "" && (orderKey == "PublicKeyDetail" || orderKey == "Signature") {
+			expectedText := data
+			rawToCopy := fullRawMap[orderKey]
+			value.OnChanged = func(s string) {
+				if s == expectedText {
+					return
+				}
+				value.SetText(expectedText)
+			}
+			copyHexBtn := widget.NewButtonWithIcon("复制原始Hex", theme.ContentCopyIcon(), func() {
+				clipboard := fyne.CurrentApp().Driver().AllWindows()[0].Clipboard()
+				clipboard.SetContent(rawToCopy)
+			})
+			valueContainer := container.NewVBox(value, container.NewHBox(copyHexBtn, layout.NewSpacer()))
 			line := container.New(layout.NewFormLayout(), realKey, valueContainer)
 			box.Add(line)
 		} else {
+			expectedText := data
+			value.OnChanged = func(s string) {
+				if s == expectedText {
+					return
+				}
+				value.SetText(expectedText)
+			}
 			realValue := container.NewStack(value)
 			line := container.New(layout.NewFormLayout(), realKey, realValue)
 			box.Add(line)
@@ -1269,44 +1641,49 @@ func ParsePublicKeyAlg(alg PublicKeyAlgorithm) string {
 	switch alg {
 	case RSA:
 		return "RSA"
+	case DSA:
+		return "DSA"
 	case SM2:
 		return "SM2"
 	case ECDSA:
 		return "ECDSA"
 	default:
-		return ""
+		return "Unknown"
 	}
-
 }
 
 // 展示证书扩展项
 func showCertificateExtensions(orderKeys []string, certExtensions map[string]string, box *fyne.Container) {
 	// 添加一个分隔线和标题
 	box.Add(widget.NewSeparator())
-	extensionTitle := widget.NewLabel("Certificate Extensions:")
+	extensionTitle := widget.NewLabel("Certificate Extensions (证书扩展项):")
 	extensionTitle.TextStyle = fyne.TextStyle{Bold: true}
 	box.Add(extensionTitle)
 
 	for _, orderKey := range orderKeys {
 		key := widget.NewLabel(orderKey)
+		key.Wrapping = fyne.TextWrapWord
 		data := certExtensions[orderKey]
 		var value *widget.Entry
-		if len(data) > 100 {
+		if len(data) > 100 || strings.Contains(data, "\n") {
 			value = widget.NewMultiLineEntry()
 			value.Wrapping = fyne.TextWrapWord
-			// 为多行输入框设置最小高度
-			value.Resize(fyne.NewSize(400, 100))
+			if strings.Contains(orderKey, "1.2.156.112562.2.3.2.4") || strings.Contains(orderKey, "2.16.840.1.114027.80.6.1") {
+				value.SetMinRowsVisible(14)
+			}
+			value.Resize(fyne.NewSize(400, 110))
 		} else {
 			value = widget.NewEntry()
-			// 不对单行Entry设置Wrapping属性，避免Fyne错误
 		}
 		value.SetText(data)
-		//防止值被修改
+		expectedText := data
 		value.OnChanged = func(s string) {
-			text := certExtensions[key.Text]
-			value.SetText(text)
+			if s == expectedText {
+				return
+			}
+			value.SetText(expectedText)
 		}
-		realKey := container.New(layout.NewGridWrapLayout(fyne.Size{150, 30}), key)
+		realKey := container.New(layout.NewGridWrapLayout(fyne.Size{220, 44}), key)
 		realValue := container.NewStack(value)
 		line := container.New(layout.NewFormLayout(), realKey, realValue)
 		box.Add(line)
