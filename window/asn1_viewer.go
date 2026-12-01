@@ -142,6 +142,25 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 
 	var tree *widget.Tree
 	var syncToggleButtons func()
+	suppressBranchSync := false
+	hexTabActive := false
+	hexDirty := true
+
+	renderHexForCurrent := func() {
+		if currentSelected == nil || currentSelected.node == nil {
+			return
+		}
+		n := currentSelected.node
+		hexTarget := n.Content
+		hexTitle := fmt.Sprintf("内容字节 (Content, %d 字节, 起始偏移 +%d):\n", len(n.Content), n.Offset+n.HeaderLen)
+		if len(hexTarget) == 0 && len(n.FullBytes) > 0 {
+			hexTarget = n.FullBytes
+			hexTitle = fmt.Sprintf("完整 TLV 字节 (FullBytes, %d 字节, 起始偏移 +%d):\n", len(n.FullBytes), n.Offset)
+		}
+		hexText := hexTitle + helper.FormatHexBlockPreview(hexTarget, 512, true)
+		setReadOnlyEntry(hexEntry, hexText)
+		hexDirty = false
+	}
 
 	updateInspector := func(item *asn1TreeEntry) {
 		currentSelected = item
@@ -191,26 +210,27 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 		} else {
 			valBuilder.WriteString("\n【解析值】\n" + n.Value)
 		}
-		setReadOnlyEntry(decodedEntry, strings.TrimSpace(valBuilder.String()))
+		setReadOnlyEntry(decodedEntry, truncateLargeDisplayText(strings.TrimSpace(valBuilder.String()), 6000))
 
-		// 构建「Hex + ASCII 字节视图」
-		hexTarget := n.Content
-		hexTitle := fmt.Sprintf("内容字节 (Content, %d 字节, 起始偏移 +%d):\n", len(n.Content), n.Offset+n.HeaderLen)
-		if len(hexTarget) == 0 && len(n.FullBytes) > 0 {
-			hexTarget = n.FullBytes
-			hexTitle = fmt.Sprintf("完整 TLV 字节 (FullBytes, %d 字节, 起始偏移 +%d):\n", len(n.FullBytes), n.Offset)
+		// 懒渲染 Hex 视图：仅当用户正在看「Hex / ASCII 字节」页签时才立即渲染
+		hexDirty = true
+		if hexTabActive {
+			renderHexForCurrent()
 		}
-		preview := hexTarget
-		truncated := false
-		if len(preview) > 4096 {
-			preview = preview[:4096]
-			truncated = true
+	}
+
+	// 计算树中最宽一行的模板文本：Fyne 的 widget.Tree 仅根据 CreateNode 返回模板测量横向滚动总宽度
+	widestRowSample := "ASN.1 Node"
+	maxVisualLen := len(widestRowSample)
+	for _, uid := range orderedUIDs {
+		lblText := entries[uid].rowLabel
+		if len(lblText) > 320 {
+			lblText = lblText[:320]
 		}
-		hexText := hexTitle + helper.FormatHexBlock(preview, true)
-		if truncated {
-			hexText += fmt.Sprintf("\n\n... (已截取前 4096 字节展示，总长 %d 字节；点击下方复制按钮可复制完整字节)", len(hexTarget))
+		if len(lblText) > maxVisualLen {
+			maxVisualLen = len(lblText)
+			widestRowSample = lblText
 		}
-		setReadOnlyEntry(hexEntry, hexText)
 	}
 
 	// 左侧虚拟化树组件
@@ -222,8 +242,9 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 			return len(filteredChildren[uid]) > 0
 		},
 		func(branch bool) fyne.CanvasObject {
-			lbl := widget.NewLabel("ASN.1 Node")
-			lbl.Truncation = fyne.TextTruncateEllipsis
+			lbl := widget.NewLabel(widestRowSample)
+			lbl.Truncation = fyne.TextTruncateOff
+			lbl.Wrapping = fyne.TextWrapOff
 			return lbl
 		},
 		func(uid widget.TreeNodeID, branch bool, obj fyne.CanvasObject) {
@@ -335,11 +356,20 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 		}
 	}
 
-	tree.OnBranchOpened = func(_ widget.TreeNodeID) { syncToggleButtons() }
-	tree.OnBranchClosed = func(_ widget.TreeNodeID) { syncToggleButtons() }
+	tree.OnBranchOpened = func(_ widget.TreeNodeID) {
+		if !suppressBranchSync {
+			syncToggleButtons()
+		}
+	}
+	tree.OnBranchClosed = func(_ widget.TreeNodeID) {
+		if !suppressBranchSync {
+			syncToggleButtons()
+		}
+	}
 
-	// 默认智能展开关键层级（直接展示证书骨架、主字段、扩展列表及增量证书描述符）
+	// 默认智能展开关键层级（批处理期间静默回调，避免 O(N^2) 重复刷新）
 	expandKeyLevels := func() {
+		suppressBranchSync = true
 		tree.CloseAllBranches()
 		for _, uid := range orderedUIDs {
 			item := entries[uid]
@@ -355,6 +385,7 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 				tree.OpenBranch(uid)
 			}
 		}
+		suppressBranchSync = false
 		syncToggleButtons()
 	}
 
@@ -420,9 +451,9 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 
 	// 顶部树操作工具栏：[展开全部/收起全部] [展开子树/收起子树] [展开关键层]
 	allToggleBtn = widget.NewButtonWithIcon("展开全部", theme.MenuExpandIcon(), func() {
+		suppressBranchSync = true
 		if areAllBranchesOpen() {
 			tree.CloseAllBranches()
-			// 若根节点下方仍有子级分支，保留根节点展开以便展示顶层骨架，同时确保全部展开状态变为 false
 			hasChildBranch := false
 			for _, ch := range filteredChildren["n0"] {
 				if len(filteredChildren[ch]) > 0 {
@@ -436,6 +467,7 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 		} else {
 			tree.OpenAllBranches()
 		}
+		suppressBranchSync = false
 		syncToggleButtons()
 	})
 
@@ -443,11 +475,13 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 		if currentSelected == nil || len(filteredChildren[currentSelected.uid]) == 0 {
 			return
 		}
+		suppressBranchSync = true
 		if isSubtreeAllOpen(currentSelected.uid) {
 			closeSubtreeRec(currentSelected.uid)
 		} else {
 			openSubtreeRec(currentSelected.uid)
 		}
+		suppressBranchSync = false
 		syncToggleButtons()
 	})
 
@@ -498,17 +532,29 @@ func NewASN1Explorer(rootNode helper.ASN1Node, totalBytes int) *ASN1ExplorerCont
 		}
 	})
 
-	inspectorTabs := container.NewAppTabs(
-		container.NewTabItemWithIcon("📖 解析值与语义", theme.DocumentIcon(), decodedEntry),
-		container.NewTabItemWithIcon("🔢 Hex / ASCII 字节", theme.GridIcon(), hexEntry),
+	decodedTab := container.NewTabItemWithIcon("📖 解析值与语义", theme.DocumentIcon(), decodedEntry)
+	hexTab := container.NewTabItemWithIcon("🔢 Hex / ASCII 字节", theme.GridIcon(), hexEntry)
+	inspectorTabs := container.NewAppTabs(decodedTab, hexTab)
+	inspectorTabs.OnSelected = func(ti *container.TabItem) {
+		hexTabActive = (ti == hexTab)
+		if hexTabActive && hexDirty {
+			renderHexForCurrent()
+		}
+	}
+
+	metaBox := container.NewVScroll(container.NewVBox(pathLabel, metaLabel))
+	rightVSplit := container.NewVSplit(
+		container.New(flexibleSplitPaneLayout{minWidth: 160, minHeight: 36}, metaBox),
+		container.New(flexibleSplitPaneLayout{minWidth: 160, minHeight: 120}, inspectorTabs),
 	)
+	rightVSplit.SetOffset(0.18)
 
 	copyBtnGrid := container.NewAdaptiveGrid(4, copyValBtn, copyContentHexBtn, copyFullHexBtn, copyB64Btn)
 	rightPane := container.NewBorder(
-		container.NewVBox(pathLabel, metaLabel, widget.NewSeparator()),
+		nil,
 		container.NewVBox(widget.NewSeparator(), copyBtnGrid),
 		nil, nil,
-		inspectorTabs,
+		rightVSplit,
 	)
 
 	split := container.NewHSplit(
@@ -702,10 +748,14 @@ func Asn1Structure(input *widget.Entry) *fyne.Container {
 			return
 		}
 
-		util.GetHistoryDB().AddHistory("🌳 ASN.1结构", inputData)
-		if historyManager := GetGlobalHistoryManager(); historyManager != nil {
-			historyManager.LoadHistoryForTab("🌳 ASN.1结构")
-		}
+		go func() {
+			util.GetHistoryDB().AddHistory("🌳 ASN.1结构", inputData)
+			if historyManager := GetGlobalHistoryManager(); historyManager != nil {
+				fyne.Do(func() {
+					historyManager.LoadHistoryForTab("🌳 ASN.1结构")
+				})
+			}
+		}()
 
 		statusLabel.SetText("正在解码输入数据...")
 		progressBar.Show()

@@ -34,32 +34,83 @@ func CertificateStructure(input *widget.Entry) *fyne.Container {
 	)
 
 	renderSingleCertificateTabs := func(cert *helper.ParsedCertificate) fyne.CanvasObject {
-		// 提前构建内嵌交互式 ASN.1 语法树（支持从分栏扩展项一键跳转定位到对应扩展 OID 节点）
-		asn1Root := helper.ParseAsn1(cert.RawDER)
-		asn1Explorer := NewASN1Explorer(asn1Root, len(cert.RawDER))
+		// 懒加载容器：首次解析仅渲染当前可见的「分栏速览」，避免主线程同步排版隐藏页签导致卡顿
+		asn1Host := container.NewStack(container.NewCenter(widget.NewLabel("正在准备 ASN.1 语法树...")))
+		flatHost := container.NewStack(container.NewCenter(widget.NewLabel("正在构建平铺总览...")))
 
-		asn1Tab := container.NewTabItemWithIcon("🌳 证书 ASN.1 语法树", theme.ZoomInIcon(), asn1Explorer.Container)
+		var asn1Explorer *ASN1ExplorerController
+		asn1Loading := false
+		flatLoaded := false
+		pendingJumpOID := ""
+
+		ensureASN1Loaded := func(targetOID string) {
+			if targetOID != "" {
+				pendingJumpOID = targetOID
+			}
+			if asn1Explorer != nil {
+				if pendingJumpOID != "" {
+					asn1Explorer.SelectOID(pendingJumpOID)
+					pendingJumpOID = ""
+				}
+				return
+			}
+			if asn1Loading {
+				return
+			}
+			asn1Loading = true
+			go func() {
+				asn1Root := helper.ParseAsn1(cert.RawDER)
+				fyne.Do(func() {
+					exp := NewASN1Explorer(asn1Root, len(cert.RawDER))
+					asn1Explorer = exp
+					asn1Host.RemoveAll()
+					asn1Host.Add(exp.Container)
+					asn1Host.Refresh()
+					if pendingJumpOID != "" {
+						exp.SelectOID(pendingJumpOID)
+						pendingJumpOID = ""
+					}
+				})
+			}()
+		}
+
+		ensureFlatLoaded := func() {
+			if flatLoaded {
+				return
+			}
+			flatLoaded = true
+			flatBox := container.NewVBox()
+			keys, values, rawCopyMap := buildParsedCertificateDetail(cert)
+			showCertificateDetailWithRawCopy(keys, values, rawCopyMap, flatBox)
+			if len(cert.ExtensionDetails) > 0 {
+				extKeys, extValues := buildParsedCertificateExtensions(cert)
+				showCertificateExtensions(extKeys, extValues, flatBox)
+			}
+			flatHost.RemoveAll()
+			flatHost.Add(container.NewScroll(flatBox))
+			flatHost.Refresh()
+		}
+
+		asn1Tab := container.NewTabItemWithIcon("🌳 证书 ASN.1 语法树", theme.ZoomInIcon(), asn1Host)
+		flatTab := container.NewTabItemWithIcon("📄 平铺总览", theme.DocumentIcon(), flatHost)
 
 		var appTabs *container.AppTabs
 		splitInspector := buildCertSplitInspector(cert, func(extOID string) {
 			if appTabs != nil {
 				appTabs.Select(asn1Tab)
 			}
-			asn1Explorer.SelectOID(extOID)
+			ensureASN1Loaded(extOID)
 		})
 		splitTab := container.NewTabItemWithIcon("📋 分栏速览 (推荐)", theme.ListIcon(), splitInspector)
 
-		// 经典平铺表单视图（保留原有阅读习惯）
-		flatBox := container.NewVBox()
-		keys, values, rawCopyMap := buildParsedCertificateDetail(cert)
-		showCertificateDetailWithRawCopy(keys, values, rawCopyMap, flatBox)
-		if len(cert.ExtensionDetails) > 0 {
-			extKeys, extValues := buildParsedCertificateExtensions(cert)
-			showCertificateExtensions(extKeys, extValues, flatBox)
-		}
-		flatTab := container.NewTabItemWithIcon("📄 平铺总览", theme.DocumentIcon(), container.NewScroll(flatBox))
-
 		appTabs = container.NewAppTabs(splitTab, asn1Tab, flatTab)
+		appTabs.OnSelected = func(ti *container.TabItem) {
+			if ti == asn1Tab {
+				ensureASN1Loaded("")
+			} else if ti == flatTab {
+				ensureFlatLoaded()
+			}
+		}
 		return appTabs
 	}
 
@@ -141,10 +192,14 @@ func CertificateStructure(input *widget.Entry) *fyne.Container {
 			return
 		}
 
-		util.GetHistoryDB().AddHistory("🏆 证书解析", inputCert)
-		if historyManager := GetGlobalHistoryManager(); historyManager != nil {
-			historyManager.LoadHistoryForTab("🏆 证书解析")
-		}
+		go func() {
+			util.GetHistoryDB().AddHistory("🏆 证书解析", inputCert)
+			if historyManager := GetGlobalHistoryManager(); historyManager != nil {
+				fyne.Do(func() {
+					historyManager.LoadHistoryForTab("🏆 证书解析")
+				})
+			}
+		}()
 
 		statusLabel.SetText("正在解码证书容器...")
 		progressBar.Show()
@@ -287,7 +342,7 @@ func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(o
 		fmt.Sprintf("公钥摘要: %s\nSPKI (Base64):\n%s\n\n%s", cert.PublicKey.Summary, spkiB64, cert.PublicKey.ExtraDetail),
 		hex.EncodeToString(cert.PublicKey.KeyBytes), cert.PublicKeyAlgorithm.OID)
 	addBasic("🔏 签名值 (Signature)", fmt.Sprintf("%d 字节", len(cert.SignatureBytes)),
-		fmt.Sprintf("签名长度: %d 字节\n\n%s", len(cert.SignatureBytes), helper.FormatHexBlock(cert.SignatureBytes, false)),
+		fmt.Sprintf("签名长度: %d 字节\n\n%s", len(cert.SignatureBytes), helper.FormatHexBlockPreview(cert.SignatureBytes, 512, false)),
 		hex.EncodeToString(cert.SignatureBytes), "")
 	addBasic("🆔 指纹 (SHA-256 / SHA-1)", cert.SHA256Fingerprint,
 		fmt.Sprintf("SHA-256 指纹:\n  %s\n\nSHA-1 指纹:\n  %s", cert.SHA256Fingerprint, cert.SHA1Fingerprint),
@@ -377,7 +432,7 @@ func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(o
 			copyRawBtn.Hide()
 		}
 
-		text := truncateLargeDisplayText(it.fullText, 50000)
+		text := truncateLargeDisplayText(it.fullText, 6000)
 		detailEntry.OnChanged = nil
 		detailEntry.SetText(text)
 		expected := text
@@ -389,15 +444,40 @@ func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(o
 		}
 	}
 
+	// 计算左侧列表所有字段名与摘要的实际最大像素宽度，以便 HScroll 支持完整左右横向滚动
+	textSize := theme.TextSize()
+	maxTitleWidth := float32(190)
+	maxValWidth := float32(220)
+	for _, it := range allItems {
+		tw := fyne.MeasureText(it.title, textSize, fyne.TextStyle{Bold: true}).Width + 24
+		if tw > maxTitleWidth {
+			maxTitleWidth = tw
+		}
+		shortSample := it.shortValue
+		if len(shortSample) > 300 {
+			shortSample = shortSample[:300]
+		}
+		vw := fyne.MeasureText(shortSample, textSize, fyne.TextStyle{}).Width + 36
+		if vw > maxValWidth {
+			maxValWidth = vw
+		}
+	}
+	if maxValWidth > 2400 {
+		maxValWidth = 2400
+	}
+	totalRowWidth := maxTitleWidth + maxValWidth + 24
+
 	list := widget.NewList(
 		func() int { return len(filtered) },
 		func() fyne.CanvasObject {
 			nameLbl := widget.NewLabel("Field")
 			nameLbl.TextStyle = fyne.TextStyle{Bold: true}
-			nameLbl.Truncation = fyne.TextTruncateEllipsis
+			nameLbl.Truncation = fyne.TextTruncateOff
+			nameLbl.Wrapping = fyne.TextWrapOff
 			valLbl := widget.NewLabel("Summary")
-			valLbl.Truncation = fyne.TextTruncateEllipsis
-			return container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(185, 28), nameLbl), nil, valLbl)
+			valLbl.Truncation = fyne.TextTruncateOff
+			valLbl.Wrapping = fyne.TextWrapOff
+			return container.NewBorder(nil, nil, container.NewGridWrap(fyne.NewSize(maxTitleWidth, 28), nameLbl), nil, valLbl)
 		},
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
 			if id < 0 || id >= len(filtered) {
@@ -460,7 +540,10 @@ func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(o
 	searchBox.OnChanged = func(string) { applyListFilter() }
 
 	leftTopBar := container.NewBorder(nil, nil, filterSelect, nil, searchBox)
-	leftPanel := container.NewBorder(container.NewVBox(leftTopBar, widget.NewSeparator()), nil, nil, nil, list)
+	horizScrollableList := container.NewHScroll(
+		container.New(flexibleSplitPaneLayout{minWidth: totalRowWidth, minHeight: 120}, list),
+	)
+	leftPanel := container.NewBorder(container.NewVBox(leftTopBar, widget.NewSeparator()), nil, nil, nil, horizScrollableList)
 
 	rightBottomBar := container.NewVBox(
 		widget.NewSeparator(),
@@ -481,7 +564,6 @@ func buildCertSplitInspector(cert *helper.ParsedCertificate, onJumpToASN1 func(o
 
 	if len(filtered) > 0 {
 		list.Select(0)
-		showItem(filtered[0])
 	}
 	return split
 }

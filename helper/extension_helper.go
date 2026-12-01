@@ -338,6 +338,15 @@ func FormatHexBlock(data []byte, asciiColumn bool) string {
 	return strings.Join(lines, "\n")
 }
 
+// FormatHexBlockPreview 格式化十六进制预览块（超过 maxBytes 时只格式化前 maxBytes 字节以保证 UI 流畅，完整字节仍由复制按钮提供）
+func FormatHexBlockPreview(data []byte, maxBytes int, asciiColumn bool) string {
+	if maxBytes <= 0 || len(data) <= maxBytes {
+		return FormatHexBlock(data, asciiColumn)
+	}
+	return FormatHexBlock(data[:maxBytes], asciiColumn) +
+		fmt.Sprintf("\n... (已预览前 %d / 共 %d 字节，点击「复制原始Hex」可复制完整数据)", maxBytes, len(data))
+}
+
 func spaceHex(data []byte) string {
 	if len(data) == 0 {
 		return ""
@@ -411,7 +420,7 @@ func DecodeSingleExtension(ext pkix.Extension, occurrence int) ExtensionDetail {
 		if summaryTree := buildBoundedASN1Summary(ext.Value); summaryTree != "" {
 			sb.WriteString("\nDER 结构摘要:\n" + summaryTree + "\n")
 		}
-		sb.WriteString("\n原始十六进制:\n" + FormatHexBlock(ext.Value, true))
+		sb.WriteString("\n原始十六进制:\n" + FormatHexBlockPreview(ext.Value, 512, true))
 		base.FormattedText = sb.String()
 		return base
 	}
@@ -425,7 +434,7 @@ func markMalformedExt(base ExtensionDetail, reason string) ExtensionDetail {
 	if summaryTree := buildBoundedASN1Summary(base.RawValue); summaryTree != "" {
 		sb.WriteString("\nDER ASN.1 结构树:\n" + summaryTree + "\n")
 	}
-	sb.WriteString(fmt.Sprintf("\n原始十六进制（%d 字节）:\n%s", len(base.RawValue), FormatHexBlock(base.RawValue, true)))
+	sb.WriteString(fmt.Sprintf("\n原始十六进制（%d 字节）:\n%s", len(base.RawValue), FormatHexBlockPreview(base.RawValue, 512, true)))
 	base.FormattedText = sb.String()
 	return base
 }
@@ -1363,7 +1372,7 @@ func decodeDeltaCertificateDescriptorExt(base ExtensionDetail, depth int) Extens
 			sb.WriteString(fmt.Sprintf("    r: %s\n    s: %s\n", r, s))
 		}
 	}
-	for _, line := range strings.Split(FormatHexBlock(delta.SignatureBytes, false), "\n") {
+	for _, line := range strings.Split(FormatHexBlockPreview(delta.SignatureBytes, 256, false), "\n") {
 		sb.WriteString("    " + line + "\n")
 	}
 

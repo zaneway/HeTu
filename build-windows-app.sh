@@ -4,6 +4,10 @@
 
 set -e  # 遇到错误立即退出
 
+# NSIS 和发布步骤共用版本号，确保编译输出与最终文件名一致。
+APP_VERSION="1.0.16"
+INSTALLER_NAME="HeTu-${APP_VERSION}-Setup.exe"
+
 # 颜色输出函数
 print_info() {
     echo -e "\033[36m[INFO]\033[0m $1"
@@ -80,40 +84,43 @@ build_executable() {
     fi
 }
 
-# 转换PNG图标为ICO格式
+# 在生成 NSIS 脚本前准备图标。PNG 用于打包，ICO 转换失败时使用默认安装图标。
 convert_icon() {
-    local dir=$(pwd)
-    local png_icon="$dir/Icon.png"
-    local ico_icon="$dir/dist/windows/Icon.ico"
-    
-    if [ -f "$png_icon" ]; then
-        print_info "检查图标转换工具..."
-        
-        # 检查是否有ImageMagick
-        if command -v convert &> /dev/null; then
-            print_info "使用ImageMagick转换PNG为ICO格式..."
-            convert "$png_icon" -resize 256x256 "$ico_icon"
-            if [ $? -eq 0 ]; then
-                print_success "图标转换完成: $ico_icon"
-                return 0
-            else
-                print_warning "ImageMagick转换失败，将复制原PNG文件"
-            fi
-        else
-            print_warning "ImageMagick未安装，建议安装: brew install imagemagick"
-        fi
-        
-        # 如果转换失败或没有ImageMagick，直接复制PNG
-        print_info "复制PNG图标文件..."
-        cp "$png_icon" "$dir/dist/windows/Icon.png"
-        return 1
+    local png_icon="Icon.png"
+    local staged_png="dist/windows/Icon.png"
+    local ico_icon="dist/windows/Icon.ico"
+    local image_magick
+
+    # 清除上一次构建的图标，确保 NSIS 只引用本次准备的文件。
+    rm -f "$staged_png" "$ico_icon"
+    if [ ! -f "$png_icon" ]; then
+        print_warning "Icon.png文件不存在，将使用默认安装图标"
+        return 0
+    fi
+
+    cp "$png_icon" "$staged_png"
+
+    # ImageMagick 7 使用 magick，ImageMagick 6 使用 convert。
+    if command -v magick &> /dev/null; then
+        image_magick=magick
+    elif command -v convert &> /dev/null; then
+        image_magick=convert
     else
-        print_warning "Icon.png文件不存在"
-        return 1
+        print_warning "ImageMagick未安装，将使用默认安装图标"
+        return 0
+    fi
+
+    print_info "使用ImageMagick转换PNG为ICO格式..."
+    if "$image_magick" "$staged_png" -resize 256x256 "$ico_icon"; then
+        print_success "图标转换完成: $ico_icon"
+    else
+        # 转换失败时可能留下不完整的 ICO，移除后由 NSIS 采用默认图标。
+        rm -f "$ico_icon"
+        print_warning "ImageMagick转换失败，将使用默认安装图标"
     fi
 }
 
-# 创建NSIS安装脚本
+# 根据已准备的构建产物生成 NSIS 脚本，图标文件按实际存在情况加入安装包。
 create_nsis_script() {
     local dir=$(pwd)
     local nsis_script="$dir/dist/windows/installer.nsi"
@@ -133,7 +140,7 @@ create_nsis_script() {
 
 ; 安装包基本信息
 !define APP_NAME "HeTu"
-!define APP_VERSION "1.0.8"
+!define APP_VERSION "$APP_VERSION"
 !define APP_PUBLISHER "HeTu Development Team"
 !define APP_URL "https://github.com/zaneway/HeTu"
 !define APP_DESCRIPTION "河图密码学工具箱 - 可视化密码学操作平台"
@@ -141,7 +148,7 @@ create_nsis_script() {
 
 ; 安装包属性
 Name "\${APP_NAME} \${APP_VERSION}"
-OutFile "HeTu-\${APP_VERSION}-Setup.exe"
+OutFile "$INSTALLER_NAME"
 InstallDir "\$PROGRAMFILES64\\\${APP_NAME}"
 InstallDirRegKey HKLM "Software\\\${APP_NAME}" "InstallDir"
 
@@ -341,18 +348,12 @@ Section "!核心程序" SecCore
     
 EOF
 
-    # 根据是否有ICO图标添加相应的文件
+    # NSIS 的 File 指令要求源文件存在，两种图标分别按本次产物添加。
     if [ "$has_ico_icon" = true ]; then
-        cat >> "$nsis_script" << EOF
-    ; 安装图标文件
-    File "Icon.ico"
-    File "Icon.png"
-EOF
-    else
-        cat >> "$nsis_script" << EOF
-    ; 安装图标文件
-    File "Icon.png"
-EOF
+        printf '    File "Icon.ico"\n' >> "$nsis_script"
+    fi
+    if [ -f "$dir/dist/windows/Icon.png" ]; then
+        printf '    File "Icon.png"\n' >> "$nsis_script"
     fi
 
     cat >> "$nsis_script" << 'EOF'
@@ -527,41 +528,27 @@ EOF
     print_success "许可证文件创建完成: $license_file"
 }
 
-# 构建安装包
+# 编译已生成的 NSIS 脚本，成功后将该版本的安装包移到项目根目录。
 build_installer() {
     if [ "$NSIS_AVAILABLE" = true ]; then
         local dir=$(pwd)
         
         print_info "开始构建Windows安装包..."
         
-        # 转换并复制图标文件
-        convert_icon
-        
-        # 进入构建目录
-        cd "$dir/dist/windows"
-        
-        # 执行NSIS编译
-        makensis installer.nsi
-        
-        if [ $? -eq 0 ]; then
-            print_success "Windows安装包构建完成: $dir/dist/windows/HeTu-1.0.0-Setup.exe"
-            
-            # 移动到根目录
-            mv "HeTu-1.0.0-Setup.exe" "$dir/"
-            print_success "安装包已移动到: $dir/HeTu-1.0.0-Setup.exe"
-        else
+        # NSIS 以构建目录为工作目录，确保相对路径能找到安装资源。
+        if ! (cd "$dir/dist/windows" && makensis installer.nsi); then
             print_error "Windows安装包构建失败"
             exit 1
         fi
-        
-        # 返回原目录
-        cd "$dir"
+
+        mv "$dir/dist/windows/$INSTALLER_NAME" "$dir/"
+        print_success "Windows安装包构建完成: $dir/$INSTALLER_NAME"
     else
         print_warning "跳过安装包构建（makensis未安装）"
     fi
 }
 
-# 显示构建结果
+# 显示构建产物，安装包路径与 NSIS 使用同一文件名。
 show_build_results() {
     local dir=$(pwd)
     
@@ -571,15 +558,15 @@ show_build_results() {
     echo "构建产物："
     echo "  📦 可执行文件: $dir/dist/windows/HeTu.exe"
     
-    if [ "$NSIS_AVAILABLE" = true ] && [ -f "$dir/HeTu-1.0.0-Setup.exe" ]; then
-        echo "  📦 安装包: $dir/HeTu-1.0.0-Setup.exe"
+    if [ "$NSIS_AVAILABLE" = true ] && [ -f "$dir/$INSTALLER_NAME" ]; then
+        echo "  📦 安装包: $dir/$INSTALLER_NAME"
     fi
     
     echo
     echo "使用方法："
     echo "  1. 直接运行: dist/windows/HeTu.exe"
-    if [ "$NSIS_AVAILABLE" = true ] && [ -f "$dir/HeTu-1.0.0-Setup.exe" ]; then
-        echo "  2. 安装后使用: 双击 HeTu-1.0.0-Setup.exe 进行安装"
+    if [ "$NSIS_AVAILABLE" = true ] && [ -f "$dir/$INSTALLER_NAME" ]; then
+        echo "  2. 安装后使用: 双击 $INSTALLER_NAME 进行安装"
     fi
     
 }

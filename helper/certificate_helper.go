@@ -810,7 +810,7 @@ func DescribePublicKey(alg AlgorithmInfo, rawSPKI, keyBytes []byte) PublicKeyDet
 			sb.WriteString(fmt.Sprintf("抗量子公钥 (%s): %d 字节\n", alg.Name, len(keyBytes)))
 		}
 		sb.WriteString("原始公钥字节 (SPKI BIT STRING Hex):\n")
-		sb.WriteString(FormatHexBlock(keyBytes, false))
+		sb.WriteString(FormatHexBlockPreview(keyBytes, 256, false))
 		details.ExtraDetail = sb.String()
 
 	default:
@@ -819,7 +819,7 @@ func DescribePublicKey(alg AlgorithmInfo, rawSPKI, keyBytes []byte) PublicKeyDet
 		} else {
 			details.Summary = alg.Name
 		}
-		details.ExtraDetail = fmt.Sprintf("原始公钥字节 (%d 字节):\n%s", len(keyBytes), FormatHexBlock(keyBytes, false))
+		details.ExtraDetail = fmt.Sprintf("原始公钥字节 (%d 字节):\n%s", len(keyBytes), FormatHexBlockPreview(keyBytes, 256, false))
 	}
 
 	return details

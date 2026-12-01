@@ -164,109 +164,148 @@ func createSharedInput() *widget.Entry {
 	input := widget.NewMultiLineEntry()
 	input.SetPlaceHolder("📝 请输入 Base64/Hex 格式的数据进行解析，或拖拽文件到此处...")
 	input.Wrapping = fyne.TextWrapWord
-	// 设置固定尺寸，防止移位
-	input.Resize(fyne.NewSize(0, 140)) // 宽度自适应，高度固定
-
+	input.SetMinRowsVisible(2)
 	return input
 }
 
-// 创建主要内容区域
+// 创建主要内容区域（左侧可折叠导航栏 + 右侧支持折叠与上下拖拽的输入/结果分栏）
 func createMainContent(sharedInput *widget.Entry) *fyne.Container {
-	// 输入框标签
-	inputLabel := widget.NewLabelWithStyle("📋 数据输入区域", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-
-	// 输入框容器 - 使用固定布局
-	inputContainer := container.NewVBox(
-		inputLabel,
-		container.NewPadded(sharedInput),
-		widget.NewSeparator(),
-	)
-
 	// 定义各标签页的占位符文本
 	placeholders := map[string]string{
 		CoderTab:       "📝 请输入 Base64/Hex 格式的数据进行编码转换，或拖拽文件到此处...",
 		CertificateTab: "📝 请输入 Base64/Hex 格式的证书数据进行解析，或拖拽证书文件到此处...",
 		Asn1Tab:        "📝 请输入 Base64/Hex 格式的 ASN.1 数据进行解析，或拖拽文件到此处...",
-		// KeyTab:         "📝 密钥生成工具 - 请在下方选择算法并生成密钥，或拖拽密钥文件到此处...",
-		EnvelopTab: "📝 请输入 Base64/Hex 格式的信封数据 (GMT-0009)，或拖拽文件到此处...",
-		P10Tab:     "📝 请输入 Base64/Hex 格式的 P10 证书签名请求数据，或拖拽P10文件到此处...",
-		P12Tab:     "📝 请输入 Base64/Hex 格式的证书数据生成 PFX 文件，或拖拽证书文件到此处...",
-		P7bTab:     "📝 请输入 Base64/Hex 格式的 P7B 证书链数据，或拖拽P7B文件到此处...",
-		CrlTab:     "📝 请输入 Base64/Hex 格式的 CRL 数据，或拖拽CRL文件到此处...",
-		FormatTab:  "📝 请输入 JSON 或 XML 数据进行格式化，或拖拽文件到此处...",
-		ShamirTab:  "📝 请输入要拆分的秘密数据...",
+		EnvelopTab:     "📝 请输入 Base64/Hex 格式的信封数据 (GMT-0009)，或拖拽文件到此处...",
+		P10Tab:         "📝 请输入 Base64/Hex 格式的 P10 证书签名请求数据，或拖拽P10文件到此处...",
+		P12Tab:         "📝 请输入 Base64/Hex 格式的证书数据生成 PFX 文件，或拖拽证书文件到此处...",
+		P7bTab:         "📝 请输入 Base64/Hex 格式的 P7B 证书链数据，或拖拽P7B文件到此处...",
+		CrlTab:         "📝 请输入 Base64/Hex 格式的 CRL 数据，或拖拽CRL文件到此处...",
+		FormatTab:      "📝 请输入 JSON 或 XML 数据进行格式化，或拖拽文件到此处...",
+		ShamirTab:      "📝 请输入要拆分的秘密数据...",
 	}
 
-	// 创建历史记录下拉框
-	historySelect := widget.NewSelect([]string{}, func(selected string) {
-		// 历史记录选择功能将在HistoryManager中实现
-	})
+	// 创建历史记录下拉框与管理器
+	historySelect := widget.NewSelect([]string{}, func(selected string) {})
 	historySelect.PlaceHolder = "📖 历史记录"
 
-	// 创建历史记录管理器
 	historyManager := NewHistoryManager(historySelect, sharedInput)
-
-	// 设置全局历史记录管理器引用
 	SetGlobalHistoryManager(historyManager)
 
-	// 创建清除历史记录按钮
-	clearHistoryBtn := widget.NewButtonWithIcon("🗑️", theme.DeleteIcon(), func() {
-		// 清除当前标签页的历史记录
+	clearHistoryBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
 		dialog.ShowConfirm("确认清除", "确定要清除当前标签页的所有历史记录吗？",
 			func(confirmed bool) {
 				if confirmed {
-					err := historyManager.ClearHistory()
-					if err != nil {
+					if err := historyManager.ClearHistory(); err != nil {
 						dialog.ShowError(fmt.Errorf("清除历史记录失败: %v", err), fyne.CurrentApp().Driver().AllWindows()[0])
-						return
 					}
-					//dialog.ShowInformation("成功", "历史记录已清除", fyne.CurrentApp().Driver().AllWindows()[0])
 				}
 			}, fyne.CurrentApp().Driver().AllWindows()[0])
 	})
 
-	// 设置历史记录下拉框的回调函数
 	historySelect.OnChanged = func(selected string) {
 		historyManager.SelectHistory(selected)
 	}
 
-	// 创建历史记录容器
-	historyContainer := container.NewBorder(
-		nil,
-		nil,
-		clearHistoryBtn,
-		nil,
-		historySelect,
-	)
+	// 创建左侧导航栏与主内容容器
+	sidebar, contentContainer := createSidebarNavigation(sharedInput, placeholders, historyManager)
 
-	// 将历史记录容器添加到输入框容器中
-	inputContainer.Add(historyContainer)
-	inputContainer.Add(widget.NewSeparator())
-
-	// 创建多行标签页（使用自定义布局）
-	tabs := createMultiRowTabs(sharedInput, placeholders, historyManager)
-
-	// 设置默认占位符（编码转换）
+	// 设置默认占位符并加载初始历史记录
 	sharedInput.SetPlaceHolder(placeholders[CoderTab])
+	historyManager.LoadHistoryForTab(CoderTab)
 
-	// 移除输入框内容变化时的自动保存逻辑
-	// 当输入框内容发生变化时，不再自动保存到历史记录
+	// 输入区标题摘要（收起时显示当前已输入字符数）
+	inputTitleLabel := widget.NewLabelWithStyle("📋 数据输入区", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	updateInputTitle := func(collapsed bool) {
+		n := len(sharedInput.Text)
+		if collapsed {
+			if n > 0 {
+				inputTitleLabel.SetText(fmt.Sprintf("📋 输入区 (已收起 · %d 字符)", n))
+			} else {
+				inputTitleLabel.SetText("📋 输入区 (已收起)")
+			}
+		} else {
+			inputTitleLabel.SetText("📋 数据输入区")
+		}
+	}
+
+	// 右侧工作区：展开时为 VSplit（可上下拖拽调节比例），收起时为 Border（顶部仅留一行）
+	rightHost := container.NewStack()
+	isInputCollapsed := false
+	savedSplitOffset := 0.22
+
+	var toggleInputBtn *widget.Button
+	var activeVSplit *container.Split
+
+	// 顶部单行输入工具栏（标题 + 历史记录下拉 + 清空历史 + 收起/展开按钮）
+	buildInputHeader := func() *fyne.Container {
+		return container.NewBorder(
+			nil, nil,
+			inputTitleLabel,
+			container.NewHBox(clearHistoryBtn, toggleInputBtn),
+			historySelect,
+		)
+	}
+
+	rebuildRightWorkspace := func() {
+		updateInputTitle(isInputCollapsed)
+		headerBar := buildInputHeader()
+		rightHost.RemoveAll()
+
+		if isInputCollapsed {
+			activeVSplit = nil
+			collapsedLayout := container.NewBorder(
+				container.NewVBox(headerBar, widget.NewSeparator()),
+				nil, nil, nil,
+				contentContainer,
+			)
+			rightHost.Add(collapsedLayout)
+		} else {
+			inputPane := container.NewBorder(headerBar, nil, nil, nil, sharedInput)
+			vSplit := container.NewVSplit(
+				container.New(flexibleSplitPaneLayout{minWidth: 200, minHeight: 76}, inputPane),
+				container.New(flexibleSplitPaneLayout{minWidth: 200, minHeight: 160}, contentContainer),
+			)
+			vSplit.SetOffset(savedSplitOffset)
+			activeVSplit = vSplit
+			rightHost.Add(vSplit)
+		}
+		rightHost.Refresh()
+	}
+
+	toggleInputBtn = widget.NewButtonWithIcon("收起输入", theme.MenuDropUpIcon(), func() {
+		if !isInputCollapsed && activeVSplit != nil {
+			savedSplitOffset = activeVSplit.Offset
+		}
+		isInputCollapsed = !isInputCollapsed
+		if isInputCollapsed {
+			toggleInputBtn.SetText("展开输入")
+			toggleInputBtn.SetIcon(theme.MenuExpandIcon())
+		} else {
+			toggleInputBtn.SetText("收起输入")
+			toggleInputBtn.SetIcon(theme.MenuDropUpIcon())
+		}
+		rebuildRightWorkspace()
+	})
+
 	originalOnChanged := sharedInput.OnChanged
 	sharedInput.OnChanged = func(s string) {
-		// 调用原来的OnChanged处理函数（如果存在）
 		if originalOnChanged != nil {
 			originalOnChanged(s)
 		}
-		// 不再自动保存历史记录
+		if isInputCollapsed {
+			updateInputTitle(true)
+		}
 	}
 
-	// 主要内容区域 - 使用Border布局分离输入框和标签页
+	rebuildRightWorkspace()
+
+	// 整体主体：左侧导航栏 + 右侧工作区
 	mainContent := container.NewBorder(
-		inputContainer, // 顶部固定输入框
-		nil,            // 底部
-		nil,            // 左侧
-		nil,            // 右侧
-		tabs,           // 中心标签页内容
+		nil,       // 顶部
+		nil,       // 底部
+		sidebar,   // 左侧功能导航栏
+		nil,       // 右侧
+		rightHost, // 主工作区（可折叠/拖拽输入区 + 功能内容）
 	)
 
 	return container.NewPadded(mainContent)
@@ -275,7 +314,7 @@ func createMainContent(sharedInput *widget.Entry) *fyne.Container {
 // 创建底部状态栏
 func createFooter() *fyne.Container {
 	// 版本信息
-	versionLabel := widget.NewLabel("v1.0.12")
+	versionLabel := widget.NewLabel("v1.0.16")
 	versionLabel.TextStyle = fyne.TextStyle{Italic: true}
 
 	// 状态信息
@@ -294,9 +333,8 @@ func createFooter() *fyne.Container {
 	return container.NewPadded(footerContainer)
 }
 
-// createMultiRowTabs 创建多行显示的标签页
-func createMultiRowTabs(sharedInput *widget.Entry, placeholders map[string]string, historyManager *HistoryManager) *fyne.Container {
-	// 定义所有标签页的数据
+// createSidebarNavigation 创建左侧竖排功能导航栏（支持一键折叠收起以腾出横向空间）与右侧内容容器
+func createSidebarNavigation(sharedInput *widget.Entry, placeholders map[string]string, historyManager *HistoryManager) (*fyne.Container, *fyne.Container) {
 	tabItems := []struct {
 		name    string
 		icon    fyne.Resource
@@ -305,9 +343,7 @@ func createMultiRowTabs(sharedInput *widget.Entry, placeholders map[string]strin
 		{CoderTab, theme.ZoomInIcon(), func() *fyne.Container { return CoderStructure(sharedInput) }},
 		{CertificateTab, theme.InfoIcon(), func() *fyne.Container { return CertificateStructure(sharedInput) }},
 		{Asn1Tab, theme.ZoomInIcon(), func() *fyne.Container { return Asn1Structure(sharedInput) }},
-		// {KeyTab, theme.ColorChromaticIcon(), func() *fyne.Container { return KeyStructure(sharedInput) }},
 		{EnvelopTab, theme.FolderIcon(), func() *fyne.Container { return SM2EnvelopedPfxStructure(sharedInput) }},
-		//{P10Tab, theme.DocumentIcon(), func() *fyne.Container { return P10Structure(sharedInput) }},
 		{P12Tab, theme.AccountIcon(), func() *fyne.Container { return SM2PfxStructure(sharedInput) }},
 		{P7bTab, theme.InfoIcon(), func() *fyne.Container { return P7bStructure(sharedInput) }},
 		{CrlTab, theme.AccountIcon(), func() *fyne.Container { return CrlStructure(sharedInput) }},
@@ -316,31 +352,21 @@ func createMultiRowTabs(sharedInput *widget.Entry, placeholders map[string]strin
 		{ShamirTab, theme.VisibilityIcon(), func() *fyne.Container { return ShamirStructure(sharedInput) }},
 	}
 
-	// 创建内容容器
 	contentContainer := container.NewStack()
-
-	// 初始化显示第一个标签页的内容
 	if len(tabItems) > 0 {
 		contentContainer.Add(tabItems[0].content())
 	}
 
-	// 创建标签按钮容器（使用网格布局支持多行）
 	var tabButtons []fyne.CanvasObject
 	for i, item := range tabItems {
-		index := i // 捕获索引
+		index := i
 		tabName := item.name
-		// 捕获内容函数，避免闭包问题
 		contentFunc := item.content
 
-		// 创建标签按钮
 		tabBtn := widget.NewButtonWithIcon(tabName, item.icon, func() {
-			// 移除旧内容
 			contentContainer.RemoveAll()
-
-			// 添加新内容
 			contentContainer.Add(contentFunc())
 
-			// 更新按钮样式（高亮当前选中的标签）
 			for j, btn := range tabButtons {
 				if button, ok := btn.(*widget.Button); ok {
 					if j == index {
@@ -348,27 +374,21 @@ func createMultiRowTabs(sharedInput *widget.Entry, placeholders map[string]strin
 					} else {
 						button.Importance = widget.MediumImportance
 					}
-					// 刷新按钮以更新显示
 					button.Refresh()
 				}
 			}
 
-			// 更新占位符
 			if placeholder, exists := placeholders[tabName]; exists {
 				sharedInput.SetPlaceHolder(placeholder)
 				sharedInput.Refresh()
 			}
 
-			// 更新当前标签页
 			historyManager.SetCurrentTab(tabName)
-
-			// 加载该标签页的历史记录
 			historyManager.LoadHistoryForTab(tabName)
-
 			contentContainer.Refresh()
 		})
+		tabBtn.Alignment = widget.ButtonAlignLeading
 
-		// 设置第一个按钮为高亮
 		if i == 0 {
 			tabBtn.Importance = widget.HighImportance
 		} else {
@@ -378,20 +398,47 @@ func createMultiRowTabs(sharedInput *widget.Entry, placeholders map[string]strin
 		tabButtons = append(tabButtons, tabBtn)
 	}
 
-	// 使用网格布局，每行最多显示5个标签，自动换行
-	// 使用 container.NewAdaptiveGrid 可以自动适应窗口大小
-	tabButtonsContainer := container.NewGridWithColumns(5, tabButtons...)
+	navList := container.NewVScroll(container.NewVBox(tabButtons...))
+	navTitle := widget.NewLabelWithStyle("🧭 功能模块", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
-	// 将标签按钮容器和内容容器组合
-	result := container.NewBorder(
-		tabButtonsContainer, // 顶部：标签按钮（多行显示）
-		nil,                 // 底部
-		nil,                 // 左侧
-		nil,                 // 右侧
-		contentContainer,    // 中心：标签页内容
-	)
+	sidebarHost := container.NewStack()
+	isNavCollapsed := false
 
-	return result
+	var collapseNavBtn *widget.Button
+	var expandNavBtn *widget.Button
+
+	rebuildSidebar := func() {
+		sidebarHost.RemoveAll()
+		if isNavCollapsed {
+			slimBar := container.NewBorder(
+				expandNavBtn, nil, nil, widget.NewSeparator(),
+				nil,
+			)
+			sidebarHost.Add(slimBar)
+		} else {
+			navHeader := container.NewBorder(nil, nil, navTitle, collapseNavBtn, nil)
+			expandedBar := container.NewBorder(
+				container.NewVBox(navHeader, widget.NewSeparator()),
+				nil, nil,
+				widget.NewSeparator(),
+				navList,
+			)
+			sidebarHost.Add(container.New(flexibleSplitPaneLayout{minWidth: 148, minHeight: 200}, expandedBar))
+		}
+		sidebarHost.Refresh()
+	}
+
+	collapseNavBtn = widget.NewButtonWithIcon("", theme.NavigateBackIcon(), func() {
+		isNavCollapsed = true
+		rebuildSidebar()
+	})
+	expandNavBtn = widget.NewButtonWithIcon("", theme.NavigateNextIcon(), func() {
+		isNavCollapsed = false
+		rebuildSidebar()
+	})
+
+	rebuildSidebar()
+	return sidebarHost, contentContainer
 }
 
 func refreshTimeSeconds() *widget.Label {
